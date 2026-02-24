@@ -19,6 +19,7 @@ const wsRelayUrl = import.meta.env.VITE_WS_RELAY_URL || '';
 const OPENSKY_BASE_URL = wsRelayUrl
   ? wsRelayUrl.replace('wss://', 'https://').replace('ws://', 'http://').replace(/\/$/, '') + '/opensky'
   : '';
+const FALLBACK_MILITARY_URL = '/api/fr24-military';
 
 // Cache configuration
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes - match refresh interval
@@ -65,6 +66,25 @@ type OpenSkyStateArray = [
 interface OpenSkyResponse {
   time: number;
   states: OpenSkyStateArray[] | null;
+}
+
+interface FallbackFlight {
+  provider?: string;
+  hex?: string | null;
+  callsign?: string | null;
+  lat?: number | null;
+  lon?: number | null;
+  heading?: number | null;
+  altitudeFt?: number | null;
+  speedKt?: number | null;
+  typeCode?: string | null;
+  registration?: string | null;
+  lastSeen?: number | null;
+}
+
+interface FallbackMilitaryResponse {
+  provider?: string;
+  flights?: FallbackFlight[];
 }
 
 /**
@@ -321,6 +341,79 @@ async function fetchFromOpenSky(): Promise<MilitaryFlight[]> {
   return allFlights;
 }
 
+async function fetchFromFallbackProvider(): Promise<MilitaryFlight[]> {
+  try {
+    const response = await fetch(FALLBACK_MILITARY_URL, {
+      headers: { 'Accept': 'application/json' },
+    });
+    if (!response.ok) return [];
+
+    const payload: FallbackMilitaryResponse = await response.json();
+    const rawFlights = Array.isArray(payload.flights) ? payload.flights : [];
+    const mapped: MilitaryFlight[] = [];
+
+    for (const raw of rawFlights) {
+      const hex = String(raw.hex ?? '').trim().toLowerCase();
+      const lat = Number(raw.lat);
+      const lon = Number(raw.lon);
+      if (!hex || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+
+      const callsign = String(raw.callsign ?? '').trim();
+      const info = determineAircraftInfo(
+        callsign,
+        hex,
+        undefined,
+        raw.typeCode ? String(raw.typeCode) : undefined
+      );
+
+      let history = flightHistory.get(hex);
+      if (!history) {
+        history = { positions: [], lastUpdate: Date.now() };
+        flightHistory.set(hex, history);
+      }
+      history.positions.push([lat, lon]);
+      if (history.positions.length > HISTORY_MAX_POINTS) {
+        history.positions.shift();
+      }
+      history.lastUpdate = Date.now();
+
+      const nearbyHotspot = getNearbyHotspot(lat, lon);
+      const isInteresting = nearbyHotspot?.priority === 'high' ||
+        info.type === 'bomber' ||
+        info.type === 'reconnaissance' ||
+        info.type === 'awacs';
+
+      mapped.push({
+        id: `${raw.provider || payload.provider || 'fallback'}-${hex}`,
+        callsign: callsign || `UNKN-${hex.substring(0, 4).toUpperCase()}`,
+        hexCode: hex.toUpperCase(),
+        aircraftType: info.type,
+        operator: info.operator,
+        operatorCountry: info.country,
+        lat,
+        lon,
+        altitude: Number.isFinite(Number(raw.altitudeFt)) ? Math.round(Number(raw.altitudeFt)) : 0,
+        heading: Number.isFinite(Number(raw.heading)) ? Math.round(Number(raw.heading)) : 0,
+        speed: Number.isFinite(Number(raw.speedKt)) ? Math.round(Number(raw.speedKt)) : 0,
+        onGround: Number(raw.altitudeFt) <= 0,
+        lastSeen: new Date(Number.isFinite(Number(raw.lastSeen)) ? Number(raw.lastSeen) : Date.now()),
+        track: history.positions.length > 1 ? [...history.positions] : undefined,
+        confidence: info.confidence,
+        isInteresting,
+        note: nearbyHotspot ? `Near ${nearbyHotspot.name}` : `Fallback provider: ${payload.provider || 'unknown'}`,
+      });
+    }
+
+    if (mapped.length > 0) {
+      console.log(`[Military Flights] Using fallback provider (${payload.provider || 'unknown'}): ${mapped.length} aircraft`);
+    }
+    return mapped;
+  } catch (error) {
+    console.warn('[Military Flights] Fallback provider fetch failed:', error);
+    return [];
+  }
+}
+
 
 /**
  * Enrich flights with Wingbits aircraft details
@@ -497,10 +590,6 @@ export async function fetchMilitaryFlights(): Promise<{
   flights: MilitaryFlight[];
   clusters: MilitaryFlightCluster[];
 }> {
-  if (!isFeatureAvailable('openskyRelay')) {
-    return { flights: [], clusters: [] };
-  }
-
   return breaker.execute(async () => {
     // Check cache
     if (flightCache && Date.now() - flightCache.timestamp < CACHE_TTL) {
@@ -508,8 +597,17 @@ export async function fetchMilitaryFlights(): Promise<{
       return { flights: flightCache.data, clusters };
     }
 
-    // Fetch from OpenSky (regional queries for efficiency)
-    let flights = await fetchFromOpenSky();
+    let flights: MilitaryFlight[] = [];
+    const openskyEnabled = isFeatureAvailable('openskyRelay');
+    if (openskyEnabled) {
+      // Fetch from OpenSky (regional queries for efficiency)
+      flights = await fetchFromOpenSky();
+    }
+
+    // Fallback chain: FlightRadar24 relay (and ADS-B fallback within relay) when OpenSky is down.
+    if (flights.length === 0) {
+      flights = await fetchFromFallbackProvider();
+    }
 
     if (flights.length === 0) {
       throw new Error('No flights returned — upstream may be down');

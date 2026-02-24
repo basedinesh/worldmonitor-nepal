@@ -2,6 +2,8 @@ import type { NewsItem, Monitor, PanelConfig, MapLayers, RelatedAsset, InternetO
 import {
   FEEDS,
   INTEL_SOURCES,
+  NEPAL_FOCUS_FEED_OVERRIDES,
+  NEPAL_INTEL_SOURCES,
   SECTORS,
   COMMODITIES,
   MARKET_SYMBOLS,
@@ -14,7 +16,7 @@ import {
   LAYER_TO_SOURCE,
 } from '@/config';
 import { BETA_MODE } from '@/config/beta';
-import { fetchCategoryFeeds, getFeedFailures, fetchMultipleStocks, fetchCrypto, fetchPredictions, fetchEarthquakes, fetchWeatherAlerts, fetchFredData, fetchInternetOutages, isOutagesConfigured, fetchAisSignals, initAisStream, getAisStatus, disconnectAisStream, isAisConfigured, fetchCableActivity, fetchCableHealth, fetchProtestEvents, getProtestStatus, fetchFlightDelays, fetchMilitaryFlights, fetchMilitaryVessels, initMilitaryVesselStream, isMilitaryVesselTrackingConfigured, fetchUSNIFleetReport, initDB, updateBaseline, calculateDeviation, addToSignalHistory, saveSnapshot, cleanOldSnapshots, analysisWorker, fetchPizzIntStatus, fetchGdeltTensions, fetchNaturalEvents, fetchRecentAwards, fetchOilAnalytics, fetchCyberThreats, drainTrendingSignals } from '@/services';
+import { fetchCategoryFeeds, getFeedFailures, fetchMultipleStocks, fetchCrypto, fetchPredictions, fetchEarthquakes, fetchWeatherAlerts, fetchFredData, fetchInternetOutages, isOutagesConfigured, fetchAisSignals, initAisStream, getAisStatus, disconnectAisStream, isAisConfigured, fetchCableActivity, fetchCableHealth, fetchProtestEvents, getProtestStatus, fetchFlightDelays, fetchMilitaryFlights, fetchMilitaryVessels, initMilitaryVesselStream, isMilitaryVesselTrackingConfigured, fetchUSNIFleetReport, initDB, updateBaseline, calculateDeviation, addToSignalHistory, saveSnapshot, cleanOldSnapshots, analysisWorker, fetchPizzIntStatus, fetchGdeltTensions, fetchNaturalEvents, fetchRecentAwards, fetchOilAnalytics, fetchCyberThreats, drainTrendingSignals, fetchNepalMarketQuote, fetchNepalCommodities, fetchNepalEconomicIndicators } from '@/services';
 import { fetchCountryMarkets } from '@/services/prediction';
 import { mlWorker } from '@/services/ml-worker';
 import { clusterNewsHybrid } from '@/services/clustering';
@@ -3333,6 +3335,108 @@ export class App {
     });
   }
 
+  private getNepalNewsIdentityKey(item: NewsItem): string {
+    const normalizedTitle = (item.title ?? '')
+      .toLowerCase()
+      .replace(/https?:\/\/\S+/g, ' ')
+      .replace(/[^a-z0-9\u0900-\u097F]+/g, ' ')
+      .trim();
+
+    if (!normalizedTitle) return '';
+
+    let normalizedLink = '';
+    try {
+      const parsed = new URL(item.link);
+      normalizedLink = `${parsed.hostname.replace(/^www\./i, '').toLowerCase()}${parsed.pathname.replace(/\/+$/g, '').toLowerCase()}`;
+    } catch {
+      normalizedLink = '';
+    }
+
+    const source = (item.source ?? '').toLowerCase().trim();
+    return normalizedLink
+      ? `${normalizedLink}|${normalizedTitle}`
+      : `${source}|${normalizedTitle}`;
+  }
+
+  private getNepalCategoryMinimumItems(category: string): number {
+    const minimums: Record<string, number> = {
+      intel: 3,
+      politics: 3,
+      gov: 3,
+      asia: 3,
+      middleeast: 2,
+      africa: 2,
+      latam: 2,
+      energy: 2,
+      thinktanks: 2,
+      finance: 2,
+      financial: 2,
+      tech: 2,
+      ai: 2,
+      layoffs: 2,
+    };
+    return minimums[category] ?? 2;
+  }
+
+  private dedupeNepalNewsAcrossCategories(): void {
+    if (!isNepalLocalizedView(this.activeMapView)) return;
+
+    const priorityOrder = [
+      'intel', 'gov', 'energy', 'finance', 'financial', 'tech', 'ai',
+      'thinktanks', 'politics', 'asia', 'middleeast', 'africa', 'latam', 'layoffs',
+    ];
+    const categories = Array.from(new Set([
+      ...priorityOrder,
+      ...Object.keys(this.newsByCategory),
+    ]));
+    const seen = new Set<string>();
+
+    for (const category of categories) {
+      const items = this.newsByCategory[category];
+      if (!items || items.length === 0) continue;
+
+      const inCategorySeen = new Set<string>();
+      const inCategoryUnique = items.filter((item) => {
+        const key = this.getNepalNewsIdentityKey(item);
+        if (!key || inCategorySeen.has(key)) return false;
+        inCategorySeen.add(key);
+        return true;
+      });
+
+      const crossCategoryUnique = inCategoryUnique.filter((item) => {
+        const key = this.getNepalNewsIdentityKey(item);
+        if (!key) return false;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+
+      // Prefer strict cross-category uniqueness to avoid the same headlines
+      // appearing in multiple Nepal-focus panels. If a category would become
+      // empty after dedupe, retain only its top local item as a hard fallback.
+      const categoryItems = crossCategoryUnique.length > 0
+        ? crossCategoryUnique
+        : inCategoryUnique.slice(0, 1);
+
+      this.newsByCategory[category] = categoryItems;
+      this.renderNewsForCategory(category, categoryItems);
+    }
+  }
+
+  private getCategoryFeedsForActiveView(
+    category: string,
+    feeds: typeof FEEDS[keyof typeof FEEDS]
+  ): typeof FEEDS[keyof typeof FEEDS] {
+    if (!isNepalLocalizedView(this.activeMapView)) return feeds;
+    const override = NEPAL_FOCUS_FEED_OVERRIDES[category];
+    return (override && override.length > 0) ? override : feeds;
+  }
+
+  private getIntelSourcesForActiveView() {
+    if (isNepalLocalizedView(this.activeMapView)) return NEPAL_INTEL_SOURCES;
+    return INTEL_SOURCES;
+  }
+
   private getLocalizedEmptyMessage(): string {
     if (!isNepalLocalizedView(this.activeMapView)) {
       return `No items in ${this.getTimeRangeLabel()}`;
@@ -3379,6 +3483,7 @@ export class App {
 
     const focusCountry = getFocusCountryForView(view);
     (this.panels['gdelt-intel'] as GdeltIntelPanel | undefined)?.setMapView(view);
+    (this.panels['live-news'] as LiveNewsPanel | undefined)?.setMapView(view);
     const ciiPanel = this.panels['cii'] as CIIPanel | undefined;
     ciiPanel?.setCountryFocus(focusCountry);
     const riskPanel = this.panels['strategic-risk'] as StrategicRiskPanel | undefined;
@@ -3390,6 +3495,11 @@ export class App {
     this.updateMonitorResults();
     void ciiPanel?.refresh(true);
     void riskPanel?.refresh();
+    // Refresh view-scoped data immediately instead of waiting for interval cycles.
+    void this.loadNews();
+    void this.loadMarkets();
+    void this.loadFredData();
+    void this.loadPredictions();
   }
 
   private renderNewsForCategory(category: string, items: NewsItem[]): void {
@@ -3416,6 +3526,7 @@ export class App {
   }
 
   private async loadNewsCategory(category: string, feeds: typeof FEEDS.politics): Promise<NewsItem[]> {
+    const previousItems = this.newsByCategory[category] ?? [];
     try {
       const panel = this.newsPanels[category];
       const renderIntervalMs = 100;
@@ -3470,7 +3581,8 @@ export class App {
         },
       });
 
-      this.renderNewsForCategory(category, items);
+      const itemsToRender = items.length > 0 ? items : previousItems;
+      this.renderNewsForCategory(category, itemsToRender);
       if (panel) {
         if (renderTimeout) {
           clearTimeout(renderTimeout);
@@ -3481,42 +3593,48 @@ export class App {
         if (items.length === 0) {
           const failures = getFeedFailures();
           const failedFeeds = enabledFeeds.filter(f => failures.has(f.name));
-          if (failedFeeds.length > 0) {
+          if (failedFeeds.length > 0 && previousItems.length === 0) {
             const names = failedFeeds.map(f => f.name).join(', ');
             panel.showError(`${t('common.noNewsAvailable')} (${names} failed)`);
           }
+          panel.setErrorState(failedFeeds.length > 0, failedFeeds.length > 0 ? 'Source fetch degraded; showing last known items' : undefined);
+        } else {
+          panel.setErrorState(false);
         }
 
         try {
-          const baseline = await updateBaseline(`news:${category}`, items.length);
-          const deviation = calculateDeviation(items.length, baseline);
+          const baseline = await updateBaseline(`news:${category}`, itemsToRender.length);
+          const deviation = calculateDeviation(itemsToRender.length, baseline);
           panel.setDeviation(deviation.zScore, deviation.percentChange, deviation.level);
         } catch (e) { console.warn(`[Baseline] news:${category} write failed:`, e); }
       }
 
       this.statusPanel?.updateFeed(category.charAt(0).toUpperCase() + category.slice(1), {
         status: 'ok',
-        itemCount: items.length,
+        itemCount: itemsToRender.length,
       });
       this.statusPanel?.updateApi('RSS2JSON', { status: 'ok' });
 
-      return items;
+      return itemsToRender;
     } catch (error) {
       this.statusPanel?.updateFeed(category.charAt(0).toUpperCase() + category.slice(1), {
         status: 'error',
         errorMessage: String(error),
       });
       this.statusPanel?.updateApi('RSS2JSON', { status: 'error' });
-      delete this.newsByCategory[category];
-      return [];
+      if (previousItems.length > 0) {
+        this.renderNewsForCategory(category, previousItems);
+      }
+      return previousItems;
     }
   }
 
   private async loadNews(): Promise<void> {
     // Build categories dynamically from whatever feeds the current variant exports
     const categories = Object.entries(FEEDS)
-      .filter((entry): entry is [string, typeof FEEDS[keyof typeof FEEDS]] => Array.isArray(entry[1]) && entry[1].length > 0)
-      .map(([key, feeds]) => ({ key, feeds }));
+      .filter((entry): entry is [string, typeof FEEDS[keyof typeof FEEDS]] => Array.isArray(entry[1]))
+      .map(([key, feeds]) => ({ key, feeds: this.getCategoryFeedsForActiveView(key, feeds) }))
+      .filter(({ feeds }) => feeds.length > 0);
 
     // Stage category fetches to avoid startup bursts and API pressure in all variants.
     const maxCategoryConcurrency = SITE_VARIANT === 'tech' ? 4 : 5;
@@ -3542,7 +3660,8 @@ export class App {
 
     // Intel (uses different source) - full variant only (defense/military news)
     if (SITE_VARIANT === 'full') {
-      const enabledIntelSources = INTEL_SOURCES.filter(f => !this.disabledSources.has(f.name));
+      const enabledIntelSources = this.getIntelSourcesForActiveView()
+        .filter(f => !this.disabledSources.has(f.name));
       const intelPanel = this.newsPanels['intel'];
       if (enabledIntelSources.length === 0) {
         delete this.newsByCategory['intel'];
@@ -3568,6 +3687,14 @@ export class App {
           console.error('[App] Intel feed failed:', intelResult[0]?.reason);
         }
       }
+    }
+
+    if (isNepalLocalizedView(this.activeMapView)) {
+      this.dedupeNepalNewsAcrossCategories();
+      collectedNews.length = 0;
+      Object.values(this.newsByCategory).forEach((items) => {
+        collectedNews.push(...items);
+      });
     }
 
     this.allNews = collectedNews;
@@ -3616,20 +3743,27 @@ export class App {
 
   private async loadMarkets(): Promise<void> {
     try {
-      const stocksResult = await fetchMultipleStocks(MARKET_SYMBOLS, {
+      const nepalQuotePromise = isNepalLocalizedView(this.activeMapView)
+        ? fetchNepalMarketQuote()
+        : Promise.resolve(null);
+      const stocksResultPromise = fetchMultipleStocks(MARKET_SYMBOLS, {
         onBatch: (partialStocks) => {
           this.latestMarkets = partialStocks;
           (this.panels['markets'] as MarketPanel).renderMarkets(partialStocks);
         },
       });
+      const [stocksResult, nepalQuote] = await Promise.all([stocksResultPromise, nepalQuotePromise]);
+      const mergedStocks = nepalQuote
+        ? [nepalQuote, ...stocksResult.data.filter((item) => item.symbol !== 'NEPSE')]
+        : stocksResult.data;
 
       const finnhubConfigMsg = 'FINNHUB_API_KEY not configured — add in Settings';
-      this.latestMarkets = stocksResult.data;
-      (this.panels['markets'] as MarketPanel).renderMarkets(stocksResult.data);
+      this.latestMarkets = mergedStocks;
+      (this.panels['markets'] as MarketPanel).renderMarkets(mergedStocks);
 
       if (stocksResult.skipped) {
         this.statusPanel?.updateApi('Finnhub', { status: 'error' });
-        if (stocksResult.data.length === 0) {
+        if (mergedStocks.length === 0) {
           this.panels['markets']?.showConfigError(finnhubConfigMsg);
         }
         this.panels['heatmap']?.showConfigError(finnhubConfigMsg);
@@ -3655,6 +3789,14 @@ export class App {
       const mapCommodity = (c: MarketData) => ({ display: c.display, price: c.price, change: c.change, sparkline: c.sparkline });
 
       let commoditiesLoaded = false;
+      if (isNepalLocalizedView(this.activeMapView)) {
+        const nepalCommodities = await fetchNepalCommodities();
+        if (nepalCommodities.length > 0) {
+          commoditiesPanel.renderCommodities(nepalCommodities);
+          commoditiesLoaded = true;
+        }
+      }
+
       for (let attempt = 0; attempt < 3 && !commoditiesLoaded; attempt++) {
         if (attempt > 0) {
           commoditiesPanel.showRetrying();
@@ -3693,7 +3835,39 @@ export class App {
 
   private async loadPredictions(): Promise<void> {
     try {
-      const predictions = await fetchPredictions();
+      let predictions: PredictionMarket[];
+      if (isNepalLocalizedView(this.activeMapView)) {
+        const [countryPredictions, candidatePredictions] = await Promise.all([
+          fetchCountryMarkets('Nepal'),
+          fetchPredictions(),
+        ]);
+
+        const regionalTerms = [
+          'nepal', 'nepali', 'kathmandu', 'himalaya', 'south asia', 'india', 'bhutan', 'bimstec', 'saarc',
+          'house of representatives', 'parliament', 'election', 'coalition',
+        ];
+        const regionalPredictions = candidatePredictions.filter((prediction) => {
+          const title = prediction.title.toLowerCase();
+          return regionalTerms.some((term) => title.includes(term));
+        });
+
+        const merged = new Map<string, PredictionMarket>();
+        [...countryPredictions, ...regionalPredictions].forEach((prediction) => {
+          const key = prediction.title.toLowerCase().trim();
+          if (!merged.has(key)) merged.set(key, prediction);
+        });
+
+        predictions = Array.from(merged.values())
+          .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
+          .slice(0, 10);
+
+        if (predictions.length === 0) {
+          predictions = candidatePredictions.slice(0, 8);
+        }
+      } else {
+        predictions = await fetchPredictions();
+      }
+
       this.latestPredictions = predictions;
       (this.panels['polymarket'] as PredictionPanel).renderPredictions(predictions);
 
@@ -3709,6 +3883,11 @@ export class App {
       this.statusPanel?.updateApi('Polymarket', { status: 'error' });
       dataFreshness.recordError('polymarket', String(error));
       dataFreshness.recordError('predictions', String(error));
+      if (this.latestPredictions.length > 0) {
+        (this.panels['polymarket'] as PredictionPanel).renderPredictions(this.latestPredictions);
+      } else {
+        (this.panels['polymarket'] as PredictionPanel).showError(t('common.failedPredictions'));
+      }
     }
   }
 
@@ -4428,6 +4607,30 @@ export class App {
 
   private async loadFredData(): Promise<void> {
     const economicPanel = this.panels['economic'] as EconomicPanel;
+    if (isNepalLocalizedView(this.activeMapView)) {
+      economicPanel?.setIndicatorsSourceLabel('NRB / NEPSE / MFD');
+      try {
+        economicPanel?.setLoading(true);
+        const data = await fetchNepalEconomicIndicators();
+        if (data.length === 0) {
+          economicPanel?.setErrorState(true, 'NRB/NEPSE data temporarily unavailable — will retry');
+          this.statusPanel?.updateApi('FRED', { status: 'error' });
+          return;
+        }
+
+        economicPanel?.setErrorState(false);
+        economicPanel?.update(data);
+        this.statusPanel?.updateApi('FRED', { status: 'ok' });
+        dataFreshness.recordUpdate('economic', data.length);
+      } catch {
+        this.statusPanel?.updateApi('FRED', { status: 'error' });
+        economicPanel?.setErrorState(true, 'NRB/NEPSE data temporarily unavailable — will retry');
+        economicPanel?.setLoading(false);
+      }
+      return;
+    }
+
+    economicPanel?.setIndicatorsSourceLabel('FRED');
     const cbInfo = getCircuitBreakerCooldownInfo('FRED Economic');
     if (cbInfo.onCooldown) {
       economicPanel?.setErrorState(true, `Temporarily unavailable (retry in ${cbInfo.remainingSeconds}s)`);

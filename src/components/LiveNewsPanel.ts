@@ -71,11 +71,31 @@ const TECH_LIVE_CHANNELS: LiveChannel[] = [
   { id: 'nasa', name: 'NASA TV', handle: '@NASA', fallbackVideoId: 'fO9e9jnhYK8', useFallbackOnly: true },
 ];
 
-const LIVE_CHANNELS = SITE_VARIANT === 'tech' ? TECH_LIVE_CHANNELS : FULL_LIVE_CHANNELS;
+// Nepal-focused live sources (auto-detects live stream from channel handle).
+const NEPAL_LIVE_CHANNELS: LiveChannel[] = [
+  { id: 'bloomberg', name: 'Bloomberg', handle: '@Bloomberg', fallbackVideoId: 'iEpJwprxDdk' },
+  { id: 'kantipur', name: 'Kantipur TV', handle: '@kantipurtvhd', fallbackVideoId: 'YkctnR86l8k' },
+  { id: 'news24nepal', name: 'News24 Nepal', handle: '@news24tvchannel', fallbackVideoId: 'P4YfO0x_--0' },
+  { id: 'ntv', name: 'NTV Nepal', handle: '@nepaltelevisionhd', fallbackVideoId: '9FWRNMnn9zo' },
+  { id: 'ap1', name: 'AP1 HD', handle: '@AP1TV', fallbackVideoId: '8oTI3h-Q9rU' },
+  { id: 'himalaya', name: 'Himalaya TV', handle: '@HimalayaTVNepal', fallbackVideoId: 'ydgF-89b5ag' },
+];
+
+function cloneChannels(channels: LiveChannel[]): LiveChannel[] {
+  return channels.map((channel) => ({ ...channel }));
+}
+
+function getChannelsForView(view: string): LiveChannel[] {
+  if (SITE_VARIANT === 'tech') return cloneChannels(TECH_LIVE_CHANNELS);
+  if (view === 'nepal') return cloneChannels(NEPAL_LIVE_CHANNELS);
+  return cloneChannels(FULL_LIVE_CHANNELS);
+}
 
 export class LiveNewsPanel extends Panel {
   private static apiPromise: Promise<void> | null = null;
-  private activeChannel: LiveChannel = LIVE_CHANNELS[0]!;
+  private mapView = 'global';
+  private channels: LiveChannel[] = getChannelsForView('global');
+  private activeChannel: LiveChannel = this.channels[0]!;
   private channelSwitcher: HTMLElement | null = null;
   private isMuted = true;
   private isPlaying = true;
@@ -305,17 +325,37 @@ export class LiveNewsPanel extends Panel {
   private createChannelSwitcher(): void {
     this.channelSwitcher = document.createElement('div');
     this.channelSwitcher.className = 'live-news-switcher';
+    this.renderChannelSwitcherButtons();
+    this.element.insertBefore(this.channelSwitcher, this.content);
+  }
 
-    LIVE_CHANNELS.forEach(channel => {
+  private renderChannelSwitcherButtons(): void {
+    const switcher = this.channelSwitcher;
+    if (!switcher) return;
+    switcher.innerHTML = '';
+
+    this.channels.forEach(channel => {
       const btn = document.createElement('button');
       btn.className = `live-channel-btn ${channel.id === this.activeChannel.id ? 'active' : ''}`;
       btn.dataset.channelId = channel.id;
       btn.textContent = channel.name;
       btn.addEventListener('click', () => this.switchChannel(channel));
-      this.channelSwitcher!.appendChild(btn);
+      switcher.appendChild(btn);
     });
+  }
 
-    this.element.insertBefore(this.channelSwitcher, this.content);
+  public setMapView(view: string): void {
+    if (this.mapView === view) return;
+    this.mapView = view;
+
+    const nextChannels = getChannelsForView(view);
+    const previousId = this.activeChannel.id;
+    this.channels = nextChannels;
+    this.activeChannel = this.channels.find((channel) => channel.id === previousId) ?? this.channels[0]!;
+
+    this.renderChannelSwitcherButtons();
+    this.destroyPlayer();
+    this.renderPlayer();
   }
 
   private async resolveChannelVideo(channel: LiveChannel, forceFallback = false): Promise<void> {

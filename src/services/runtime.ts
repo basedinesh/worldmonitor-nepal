@@ -151,7 +151,18 @@ function isLocalOnlyApiTarget(target: string): boolean {
 }
 
 function isKeyFreeApiTarget(target: string): boolean {
-  return target.startsWith('/api/register-interest');
+  if (target.startsWith('/api/register-interest')) {
+    return true;
+  }
+
+  // Nepal focus feeds are public, read-only, and intentionally usable
+  // without operator keys in desktop mode.
+  return (
+    target.startsWith('/api/nepal-news') ||
+    target.startsWith('/api/nepal-market') ||
+    target.startsWith('/api/nepal-commodities') ||
+    target.startsWith('/api/nepal-economic')
+  );
 }
 
 async function fetchLocalWithStartupRetry(

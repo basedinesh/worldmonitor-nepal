@@ -53,6 +53,8 @@ export {
 export {
   FEEDS,
   INTEL_SOURCES,
+  NEPAL_FOCUS_FEED_OVERRIDES,
+  NEPAL_INTEL_SOURCES,
 } from './feeds';
 
 export {

@@ -335,6 +335,7 @@ const COUNTRY_TAG_MAP: Record<string, string[]> = {
   'Saudi Arabia': ['middle-east', 'geopolitics'],
   'Turkey': ['middle-east', 'europe'],
   'India': ['asia', 'geopolitics'],
+  'Nepal': ['asia', 'geopolitics', 'world', 'elections'],
   'Japan': ['asia', 'geopolitics'],
   'South Korea': ['asia', 'geopolitics'],
   'North Korea': ['asia', 'geopolitics'],
@@ -389,6 +390,7 @@ function getCountryVariants(country: string): string[] {
     'germany': ['german', 'berlin', 'scholz'],
     'turkey': ['turkish', 'ankara', 'erdogan'],
     'india': ['indian', 'delhi', 'modi'],
+    'nepal': ['nepali', 'kathmandu', 'himalaya'],
     'japan': ['japanese', 'tokyo'],
     'brazil': ['brazilian', 'brasilia', 'lula', 'bolsonaro'],
     'united arab emirates': ['uae', 'emirati', 'dubai', 'abu dhabi'],
@@ -406,10 +408,24 @@ function getCountryVariants(country: string): string[] {
   return variants;
 }
 
+function getCountryFallbackTerms(country: string): string[] {
+  const lower = country.toLowerCase();
+  if (lower === 'nepal') {
+    return [
+      'nepal', 'nepali', 'kathmandu', 'south asia', 'himalaya',
+      'election', 'parliament', 'house of representatives', 'coalition',
+      'india',
+    ];
+  }
+  return getCountryVariants(country);
+}
+
 export async function fetchCountryMarkets(country: string): Promise<PredictionMarket[]> {
   const tags = COUNTRY_TAG_MAP[country] ?? ['geopolitics', 'world'];
   const uniqueTags = [...new Set(tags)].slice(0, 3);
   const variants = getCountryVariants(country);
+  const maxMarketsPerEvent = country.toLowerCase() === 'nepal' ? 2 : 1;
+  const maxResults = country.toLowerCase() === 'nepal' ? 10 : 5;
 
   try {
     const eventResults = await Promise.all(uniqueTags.map(tag => fetchEventsByTag(tag, 30)));
@@ -441,17 +457,22 @@ export async function fetchCountryMarkets(country: string): Promise<PredictionMa
                 variants.some(v => (m.question ?? '').toLowerCase().includes(v)));
           if (candidates.length === 0) continue;
 
-          const topMarket = candidates.reduce((best, m) => {
-            const vol = m.volumeNum ?? (m.volume ? parseFloat(m.volume) : 0);
-            const bestVol = best.volumeNum ?? (best.volume ? parseFloat(best.volume) : 0);
-            return vol > bestVol ? m : best;
-          });
-          markets.push({
-            title: topMarket.question || event.title,
-            yesPrice: parseMarketPrice(topMarket),
-            volume: event.volume ?? 0,
-            url: buildMarketUrl(event.slug),
-          });
+          const rankedCandidates = [...candidates]
+            .sort((a, b) => {
+              const volA = a.volumeNum ?? (a.volume ? parseFloat(a.volume) : 0);
+              const volB = b.volumeNum ?? (b.volume ? parseFloat(b.volume) : 0);
+              return volB - volA;
+            })
+            .slice(0, maxMarketsPerEvent);
+
+          for (const candidate of rankedCandidates) {
+            markets.push({
+              title: candidate.question || event.title,
+              yesPrice: parseMarketPrice(candidate),
+              volume: candidate.volumeNum ?? (candidate.volume ? parseFloat(candidate.volume) : (event.volume ?? 0)),
+              url: buildMarketUrl(event.slug, candidate.slug),
+            });
+          }
         } else {
           markets.push({
             title: event.title,
@@ -463,9 +484,32 @@ export async function fetchCountryMarkets(country: string): Promise<PredictionMa
       }
     }
 
-    return markets
+    const deduped = new Map<string, PredictionMarket>();
+    markets.forEach((market) => {
+      const key = market.title.toLowerCase().trim();
+      if (!deduped.has(key)) deduped.set(key, market);
+    });
+
+    const sorted = Array.from(deduped.values())
+      .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0));
+
+    if (sorted.length < maxResults) {
+      const fallbackTerms = getCountryFallbackTerms(country);
+      const topMarkets = await fetchTopMarkets();
+      for (const market of topMarkets) {
+        if (sorted.length >= maxResults) break;
+        const title = market.title.toLowerCase();
+        if (!fallbackTerms.some((term) => title.includes(term))) continue;
+        const key = market.title.toLowerCase().trim();
+        if (deduped.has(key)) continue;
+        deduped.set(key, market);
+        sorted.push(market);
+      }
+    }
+
+    return sorted
       .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
-      .slice(0, 5);
+      .slice(0, maxResults);
   } catch (e) {
     console.error(`[Polymarket] fetchCountryMarkets(${country}) failed:`, e);
     return [];

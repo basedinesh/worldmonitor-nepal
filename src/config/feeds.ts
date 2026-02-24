@@ -3,6 +3,8 @@ import { SITE_VARIANT } from './variant';
 
 // Helper to create RSS proxy URL (Vercel)
 const rss = (url: string) => `/api/rss-proxy?url=${encodeURIComponent(url)}`;
+const nepalNews = (topic: string, limit = 60, sourceCap = 14) =>
+  `/api/nepal-news?topic=${encodeURIComponent(topic)}&limit=${Math.max(10, Math.min(limit, 120))}&sourceCap=${Math.max(1, Math.min(sourceCap, 50))}`;
 
 // Railway proxy for feeds blocked by Vercel IPs (UN News, CISA, etc.)
 // Reuses VITE_WS_RELAY_URL which is already configured for AIS/OpenSky
@@ -137,9 +139,24 @@ export const SOURCE_TIERS: Record<string, number> = {
   'Tuoi Tre News': 2,
   // Nepal / Himalaya focus
   'Kathmandu Post': 3,
+  'The Rising Nepal': 3,
+  'OnlineKhabar English': 3,
+  'Nepal News': 3,
   'Nepal National News': 3,
   'Nepal Monitor': 3,
   'Nepal Security Monitor': 3,
+  'Nepal Security Wire': 2,
+  'Nepal General Wire': 2,
+  'Nepal Politics Wire': 2,
+  'Nepal Gov Wire': 1,
+  'Nepal Economy Wire': 2,
+  'Nepal Disaster Wire': 2,
+  'Nepal Election Wire': 2,
+  'Nepal Development Wire': 2,
+  'Nepal Social Wire': 3,
+  'Nepal South Asia Wire': 2,
+  'Nepal Analysis Wire': 3,
+  'Nepal Tech Wire': 3,
 
   // Tier 2 - Premium Startup/VC Sources
   'Y Combinator Blog': 2,
@@ -314,6 +331,21 @@ export const SOURCE_TYPES: Record<string, SourceType> = {
   'NOS Nieuws': 'mainstream', 'NRC': 'mainstream', 'De Telegraaf': 'mainstream',
   'SVT Nyheter': 'mainstream', 'Dagens Nyheter': 'mainstream', 'Svenska Dagbladet': 'mainstream',
   'Kathmandu Post': 'mainstream', 'Nepal National News': 'mainstream', 'Nepal Monitor': 'mainstream',
+  'The Rising Nepal': 'mainstream',
+  'OnlineKhabar English': 'mainstream',
+  'Nepal News': 'mainstream',
+  'Nepal General Wire': 'mainstream',
+  'Nepal Politics Wire': 'mainstream',
+  'Nepal Security Wire': 'intel',
+  'Nepal Gov Wire': 'gov',
+  'Nepal Economy Wire': 'market',
+  'Nepal Disaster Wire': 'mainstream',
+  'Nepal Election Wire': 'mainstream',
+  'Nepal Development Wire': 'market',
+  'Nepal Social Wire': 'mainstream',
+  'Nepal South Asia Wire': 'intel',
+  'Nepal Analysis Wire': 'intel',
+  'Nepal Tech Wire': 'tech',
 
   // Market/Finance
   'CNBC': 'market', 'MarketWatch': 'market', 'Yahoo Finance': 'market',
@@ -944,6 +976,76 @@ const FINANCE_FEEDS: Record<string, Feed[]> = {
 
 // Variant-aware exports
 export const FEEDS = SITE_VARIANT === 'tech' ? TECH_FEEDS : SITE_VARIANT === 'finance' ? FINANCE_FEEDS : FULL_FEEDS;
+
+// Category overrides used when map focus is set to Nepal.
+// This avoids empty panels by switching from global feeds to backend-curated Nepal bundles.
+export const NEPAL_FOCUS_FEED_OVERRIDES: Partial<Record<string, Feed[]>> = {
+  politics: [
+    { name: 'Nepal Politics Wire', url: nepalNews('politics', 70, 10) },
+    { name: 'Nepal Election Wire', url: nepalNews('election', 70, 10) },
+  ],
+  intel: [
+    { name: 'Nepal Security Wire', url: nepalNews('security', 70, 10) },
+    { name: 'Nepal Analysis Wire', url: nepalNews('analysis', 60, 10) },
+  ],
+  middleeast: [
+    { name: 'Nepal Security Wire', url: nepalNews('middleeast', 65, 10) },
+    { name: 'Nepal South Asia Wire', url: nepalNews('diaspora', 55, 8) },
+  ],
+  africa: [
+    { name: 'Nepal Disaster Wire', url: nepalNews('africa', 55, 8) },
+    { name: 'Nepal Social Wire', url: nepalNews('social', 55, 8) },
+  ],
+  latam: [
+    { name: 'Nepal Development Wire', url: nepalNews('latam', 55, 8) },
+    { name: 'Nepal Economy Wire', url: nepalNews('world', 55, 8) },
+  ],
+  asia: [
+    { name: 'Nepal South Asia Wire', url: nepalNews('asia', 70, 10) },
+    { name: 'Nepal General Wire', url: nepalNews('southasia', 65, 9) },
+  ],
+  energy: [
+    { name: 'Nepal Development Wire', url: nepalNews('energy', 70, 10) },
+    { name: 'Nepal Disaster Wire', url: nepalNews('disaster', 55, 8) },
+  ],
+  gov: [
+    { name: 'Nepal Gov Wire', url: nepalNews('government', 70, 10) },
+    { name: 'Nepal Election Wire', url: nepalNews('election', 60, 9) },
+  ],
+  thinktanks: [
+    { name: 'Nepal Analysis Wire', url: nepalNews('thinktanks', 65, 10) },
+    { name: 'Nepal South Asia Wire', url: nepalNews('analysis', 55, 8) },
+  ],
+  finance: [
+    { name: 'Nepal Economy Wire', url: nepalNews('finance', 70, 10) },
+    { name: 'Nepal Development Wire', url: nepalNews('markets', 60, 9) },
+  ],
+  financial: [
+    { name: 'Nepal Economy Wire', url: nepalNews('markets', 70, 10) },
+    { name: 'Nepal Development Wire', url: nepalNews('economy', 60, 9) },
+  ],
+  tech: [
+    { name: 'Nepal Tech Wire', url: nepalNews('tech', 70, 10) },
+    { name: 'Nepal Development Wire', url: nepalNews('development', 55, 8) },
+  ],
+  ai: [
+    { name: 'Nepal Tech Wire', url: nepalNews('ai', 60, 9) },
+    { name: 'Nepal Analysis Wire', url: nepalNews('tech', 50, 8) },
+  ],
+  layoffs: [
+    { name: 'Nepal Economy Wire', url: nepalNews('economy', 55, 8) },
+    { name: 'Nepal Politics Wire', url: nepalNews('diaspora', 50, 8) },
+  ],
+};
+
+export const NEPAL_INTEL_SOURCES: Feed[] = [
+  { name: 'Nepal Security Wire', url: nepalNews('security', 80), type: 'defense' },
+  { name: 'Nepal Analysis Wire', url: nepalNews('analysis', 80), type: 'research' },
+  { name: 'Nepal Gov Wire', url: nepalNews('government', 80), type: 'gov' },
+  { name: 'Nepal Election Wire', url: nepalNews('election', 80), type: 'gov' },
+  { name: 'Nepal Disaster Wire', url: nepalNews('disaster', 80), type: 'defense' },
+  { name: 'Nepal South Asia Wire', url: nepalNews('southasia', 60), type: 'intl' },
+];
 
 export const INTEL_SOURCES: Feed[] = [
   // Defense & Security (Tier 1)

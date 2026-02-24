@@ -477,6 +477,72 @@ function youtubeLivePlugin(): Plugin {
   };
 }
 
+function nepalNewsPlugin(): Plugin {
+  const handlerByPrefix = new Map<string, ((req: Request) => Promise<Response>) | null>([
+    ['/api/nepal-news', null],
+    ['/api/nepal-market', null],
+    ['/api/nepal-commodities', null],
+    ['/api/nepal-economic', null],
+  ]);
+
+  const moduleByPrefix = new Map<string, string>([
+    ['/api/nepal-news', './api/nepal-news.js'],
+    ['/api/nepal-market', './api/nepal-market.js'],
+    ['/api/nepal-commodities', './api/nepal-commodities.js'],
+    ['/api/nepal-economic', './api/nepal-economic.js'],
+  ]);
+
+  return {
+    name: 'nepal-news-dev',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const matchedPrefix = Array.from(moduleByPrefix.keys())
+          .find((prefix) => req.url?.startsWith(prefix));
+        if (!matchedPrefix) {
+          return next();
+        }
+
+        try {
+          let cachedHandler = handlerByPrefix.get(matchedPrefix) ?? null;
+          if (!cachedHandler) {
+            const mod = await import(moduleByPrefix.get(matchedPrefix)!);
+            cachedHandler = mod.default;
+            handlerByPrefix.set(matchedPrefix, cachedHandler);
+          }
+
+          const port = server.config.server.port || 3000;
+          const url = new URL(req.url, `http://localhost:${port}`);
+          const headers: Record<string, string> = {};
+          for (const [key, value] of Object.entries(req.headers)) {
+            if (typeof value === 'string') {
+              headers[key] = value;
+            } else if (Array.isArray(value)) {
+              headers[key] = value.join(', ');
+            }
+          }
+
+          const webRequest = new Request(url.toString(), {
+            method: req.method || 'GET',
+            headers,
+          });
+
+          const response = await cachedHandler(webRequest);
+          res.statusCode = response.status;
+          response.headers.forEach((value, key) => {
+            res.setHeader(key, value);
+          });
+          res.end(await response.text());
+        } catch (error) {
+          console.error('[nepal-news-dev] Error:', error);
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'Failed to serve Nepal API in dev' }));
+        }
+      });
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
@@ -485,6 +551,7 @@ export default defineConfig({
     htmlVariantPlugin(),
     polymarketPlugin(),
     youtubeLivePlugin(),
+    nepalNewsPlugin(),
     sebufApiPlugin(),
     brotliPrecompressPlugin(),
     VitePWA({

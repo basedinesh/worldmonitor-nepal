@@ -4,7 +4,7 @@ import type { NewsItem, ClusteredEvent, DeviationLevel, RelatedAsset, RelatedAss
 import { THREAT_PRIORITY } from '@/services/threat-classifier';
 import { formatTime, getCSSColor } from '@/utils';
 import { escapeHtml, sanitizeUrl } from '@/utils/sanitize';
-import { analysisWorker, enrichWithVelocityML, getClusterAssetContext, MAX_DISTANCE_KM, activityTracker, generateSummary, translateText } from '@/services';
+import { analysisWorker, clusterNews, enrichWithVelocityML, getClusterAssetContext, MAX_DISTANCE_KM, activityTracker, generateSummary, translateText } from '@/services';
 import { getSourcePropagandaRisk, getSourceTier, getSourceType } from '@/config/feeds';
 import { SITE_VARIANT } from '@/config';
 import { t, getCurrentLanguage } from '@/services/i18n';
@@ -301,7 +301,18 @@ export class NewsPanel extends Panel {
     } catch (error) {
       if (requestId !== this.renderRequestId) return;
       console.error('[NewsPanel] Failed to cluster news:', error);
-      this.showError(t('common.failedClusterNews'));
+      try {
+        const fallbackClusters = clusterNews(items);
+        if (fallbackClusters.length > 0) {
+          const enrichedFallback = await enrichWithVelocityML(fallbackClusters);
+          if (requestId !== this.renderRequestId) return;
+          this.renderClusters(enrichedFallback);
+          return;
+        }
+      } catch (fallbackError) {
+        console.error('[NewsPanel] Main-thread clustering fallback failed:', fallbackError);
+      }
+      // Keep already-rendered flat list instead of replacing it with an error state.
     }
   }
 

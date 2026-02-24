@@ -16,6 +16,7 @@ export class EconomicPanel extends Panel {
   private spendingData: SpendingSummary | null = null;
   private lastUpdate: Date | null = null;
   private activeTab: TabId = 'indicators';
+  private indicatorsSourceLabel = 'FRED';
 
   constructor() {
     super({ id: 'economic', title: t('panels.economic') });
@@ -41,6 +42,12 @@ export class EconomicPanel extends Panel {
     if (loading) {
       this.showLoading();
     }
+  }
+
+  public setIndicatorsSourceLabel(label: string): void {
+    this.indicatorsSourceLabel = label.trim() || 'FRED';
+    // Re-render to update footer source label immediately.
+    this.render();
   }
 
   private render(): void {
@@ -108,7 +115,7 @@ export class EconomicPanel extends Panel {
 
   private getSourceLabel(): string {
     switch (this.activeTab) {
-      case 'indicators': return 'FRED';
+      case 'indicators': return this.indicatorsSourceLabel;
       case 'oil': return 'EIA';
       case 'spending': return 'USASpending.gov';
     }

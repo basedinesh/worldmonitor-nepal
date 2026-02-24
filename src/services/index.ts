@@ -36,5 +36,8 @@ export * from './cross-module-integration';
 export * from './data-freshness';
 export * from './usa-spending';
 export * from './focus-localization';
+export * from './nepal-market';
+export * from './nepal-economic';
+export * from './nepal-commodities';
 export { generateSummary, translateText } from './summarization';
 export * from './cached-theater-posture';

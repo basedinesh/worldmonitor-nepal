@@ -15,6 +15,7 @@ const countriesSource = readFileSync(resolve(__dirname, '../src/config/countries
 const ciiServiceSource = readFileSync(resolve(__dirname, '../src/services/country-instability.ts'), 'utf-8');
 const crossModuleSource = readFileSync(resolve(__dirname, '../src/services/cross-module-integration.ts'), 'utf-8');
 const feedsSource = readFileSync(resolve(__dirname, '../src/config/feeds.ts'), 'utf-8');
+const predictionSource = readFileSync(resolve(__dirname, '../src/services/prediction/index.ts'), 'utf-8');
 const entitiesSource = readFileSync(resolve(__dirname, '../src/config/entities.ts'), 'utf-8');
 const geoSource = readFileSync(resolve(__dirname, '../src/config/geo.ts'), 'utf-8');
 const geoHubSource = readFileSync(resolve(__dirname, '../src/services/geo-hub-index.ts'), 'utf-8');
@@ -37,6 +38,7 @@ describe('Nepal localization wiring', () => {
     assert.match(appSource, /localizeClustersForView\(/);
     assert.match(appSource, /setCountryFocus\(focusCountry\)/);
     assert.match(appSource, /setMapView\(view\)/);
+    assert.match(appSource, /fetchCountryMarkets\('Nepal'\)/);
   });
 
   it('makes GDELT panel view-aware and localized', () => {
@@ -75,6 +77,11 @@ describe('Nepal localization wiring', () => {
     assert.match(feedsSource, /\{ name: 'Nepal National News', url:/);
     assert.match(feedsSource, /\{ name: 'Nepal Monitor', url:/);
     assert.match(feedsSource, /\{ name: 'Nepal Security Monitor', url:/);
+  });
+
+  it('adds Nepal mapping for prediction-market filtering', () => {
+    assert.match(predictionSource, /'Nepal':\s*\['asia', 'geopolitics', 'world', 'elections'\]/);
+    assert.match(predictionSource, /'nepal':\s*\['nepali', 'kathmandu', 'himalaya'\]/);
   });
 
   it('adds Nepal hotspots and entity references for extraction/local inference', () => {
