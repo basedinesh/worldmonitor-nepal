@@ -7,6 +7,16 @@ import { getPersistentCache, setPersistentCache } from './persistent-cache';
 import { ingestHeadlines } from './trending-keywords';
 import { getCurrentLanguage } from './i18n';
 
+interface FetchFeedOptions {
+  forceRefresh?: boolean;
+}
+
+interface FetchCategoryFeedsOptions {
+  batchSize?: number;
+  onBatch?: (items: NewsItem[]) => void;
+  forceRefresh?: boolean;
+}
+
 // Per-feed circuit breaker: track failures and cooldowns
 const FEED_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes after failure
 const MAX_FAILURES = 2; // failures before cooldown
@@ -36,6 +46,24 @@ function getFeedScope(feedName: string, lang: string): string {
   return `${feedName}${FEED_SCOPE_SEPARATOR}${lang}`;
 }
 
+function getFeedUrl(feed: Feed, lang: string): string {
+  if (typeof feed.url === 'string') return feed.url;
+  return feed.url[lang] || feed.url['en'] || Object.values(feed.url)[0] || '';
+}
+
+function normalizeUrlForScope(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function getFeedCacheScope(feedName: string, lang: string, url: string): string {
+  return `${feedName}${FEED_SCOPE_SEPARATOR}${lang}${FEED_SCOPE_SEPARATOR}${normalizeUrlForScope(url)}`;
+}
+
 function parseFeedScope(feedScope: string): { feedName: string; lang: string } {
   const splitIndex = feedScope.lastIndexOf(FEED_SCOPE_SEPARATOR);
   if (splitIndex === -1) return { feedName: feedScope, lang: 'en' };
@@ -55,14 +83,13 @@ async function readPersistentFeed(key: string): Promise<NewsItem[] | null> {
   return fromSerializable(entry.data);
 }
 
-async function loadPersistentFeed(feedScope: string): Promise<NewsItem[] | null> {
-  const scopedKey = getPersistentFeedKey(feedScope);
+async function loadPersistentFeed(cacheScope: string, feedName: string, lang: string): Promise<NewsItem[] | null> {
+  const scopedKey = getPersistentFeedKey(cacheScope);
   const scoped = await readPersistentFeed(scopedKey);
   if (scoped) return scoped;
 
   // Migration fallback: older builds stored feeds as `feed:<feedName>` without language scope.
   // Only use this for English to avoid mixing cached content across locales.
-  const { feedName, lang } = parseFeedScope(feedScope);
   if (lang !== 'en') return null;
   return readPersistentFeed(`feed:${feedName}`);
 }
@@ -159,31 +186,28 @@ function canQueueAiClassification(title: string): boolean {
   return true;
 }
 
-export async function fetchFeed(feed: Feed): Promise<NewsItem[]> {
+export async function fetchFeed(feed: Feed, options: FetchFeedOptions = {}): Promise<NewsItem[]> {
   if (feedCache.size > MAX_CACHE_ENTRIES / 2) cleanupCaches();
   const currentLang = getCurrentLanguage();
-  const feedScope = getFeedScope(feed.name, currentLang);
+  const failureScope = getFeedScope(feed.name, currentLang);
+  const url = getFeedUrl(feed, currentLang);
+  if (!url) throw new Error(`No URL found for feed ${feed.name}`);
+  const cacheScope = getFeedCacheScope(feed.name, currentLang, url);
+  const forceRefresh = options.forceRefresh === true;
 
-  if (isFeedOnCooldown(feedScope)) {
-    const cached = feedCache.get(feedScope);
+  if (!forceRefresh && isFeedOnCooldown(failureScope)) {
+    const cached = feedCache.get(cacheScope);
     if (cached) return cached.items;
-    return (await loadPersistentFeed(feedScope)) || [];
+    return (await loadPersistentFeed(cacheScope, feed.name, currentLang)) || [];
   }
 
-  const cached = feedCache.get(feedScope);
+  const cached = forceRefresh ? undefined : feedCache.get(cacheScope);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
     return cached.items;
   }
 
   try {
-    let url = typeof feed.url === 'string' ? feed.url : feed.url['en'];
-    if (typeof feed.url !== 'string') {
-      url = feed.url[currentLang] || feed.url['en'] || Object.values(feed.url)[0] || '';
-    }
-
-    if (!url) throw new Error(`No URL found for feed ${feed.name}`);
-
-    const response = await fetchWithProxy(url);
+    const response = await fetchWithProxy(url, { skipCache: forceRefresh });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
     const parser = new DOMParser();
@@ -192,8 +216,8 @@ export async function fetchFeed(feed: Feed): Promise<NewsItem[]> {
     const parseError = doc.querySelector('parsererror');
     if (parseError) {
       console.warn(`Parse error for ${feed.name}`);
-      recordFeedFailure(feedScope);
-      const persistent = await loadPersistentFeed(feedScope);
+      recordFeedFailure(failureScope);
+      const persistent = await loadPersistentFeed(cacheScope, feed.name, currentLang);
       return cached?.items || persistent || [];
     }
 
@@ -201,8 +225,9 @@ export async function fetchFeed(feed: Feed): Promise<NewsItem[]> {
     const isAtom = items.length === 0;
     if (isAtom) items = doc.querySelectorAll('entry');
 
+    const itemLimit = url.includes('/api/nepal-news') ? 25 : 5;
     const parsed = Array.from(items)
-      .slice(0, 5)
+      .slice(0, itemLimit)
       .map((item) => {
         const title = item.querySelector('title')?.textContent || '';
         let link = '';
@@ -235,9 +260,9 @@ export async function fetchFeed(feed: Feed): Promise<NewsItem[]> {
         };
       });
 
-    feedCache.set(feedScope, { items: parsed, timestamp: Date.now() });
-    void setPersistentCache(getPersistentFeedKey(feedScope), toSerializable(parsed));
-    recordFeedSuccess(feedScope);
+    feedCache.set(cacheScope, { items: parsed, timestamp: Date.now() });
+    void setPersistentCache(getPersistentFeedKey(cacheScope), toSerializable(parsed));
+    recordFeedSuccess(failureScope);
     ingestHeadlines(parsed.map(item => ({
       title: item.title,
       pubDate: item.pubDate,
@@ -263,18 +288,15 @@ export async function fetchFeed(feed: Feed): Promise<NewsItem[]> {
     return parsed;
   } catch (e) {
     console.error(`Failed to fetch ${feed.name}:`, e);
-    recordFeedFailure(feedScope);
-    const persistent = await loadPersistentFeed(feedScope);
+    recordFeedFailure(failureScope);
+    const persistent = await loadPersistentFeed(cacheScope, feed.name, currentLang);
     return cached?.items || persistent || [];
   }
 }
 
 export async function fetchCategoryFeeds(
   feeds: Feed[],
-  options: {
-    batchSize?: number;
-    onBatch?: (items: NewsItem[]) => void;
-  } = {}
+  options: FetchCategoryFeedsOptions = {}
 ): Promise<NewsItem[]> {
   const topLimit = 20;
   const batchSize = options.batchSize ?? 5;
@@ -310,7 +332,7 @@ export async function fetchCategoryFeeds(
   };
 
   for (const batch of batches) {
-    const results = await Promise.all(batch.map(fetchFeed));
+    const results = await Promise.all(batch.map((feed) => fetchFeed(feed, { forceRefresh: options.forceRefresh })));
     results.flat().forEach(insertTopItem);
     options.onBatch?.(ensureSortedDescending());
   }

@@ -1,5 +1,5 @@
 // Non-sebuf: returns XML RSS aggregation for Nepal-focused intelligence feeds
-import { getCorsHeaders, isDisallowedOrigin } from './_cors.js';
+import { getCorsHeaders } from './_cors.js';
 
 export const config = { runtime: 'edge' };
 
@@ -29,6 +29,15 @@ const SUPPORTED_TOPICS = new Set([
   'ai',
   'all',
 ]);
+
+const SUPPORTED_WINDOWS = new Set(['1h', '6h', '24h', '48h', '7d', 'all']);
+const WINDOW_TO_GOOGLE_WHEN = {
+  '1h': 'when:1h',
+  '6h': 'when:6h',
+  '24h': 'when:1d',
+  '48h': 'when:2d',
+  '7d': 'when:7d',
+};
 
 const FEED_TIMEOUT_MS = 12_000;
 const DEFAULT_LIMIT = 60;
@@ -376,6 +385,48 @@ function clampSourceCap(value) {
   return Math.floor(value);
 }
 
+function normalizeWindow(windowParam) {
+  const value = String(windowParam || 'all').toLowerCase();
+  return SUPPORTED_WINDOWS.has(value) ? value : 'all';
+}
+
+function getWindowCutoff(windowRange, now = Date.now()) {
+  const windowMsByRange = {
+    '1h': 60 * 60 * 1000,
+    '6h': 6 * 60 * 60 * 1000,
+    '24h': 24 * 60 * 60 * 1000,
+    '48h': 48 * 60 * 60 * 1000,
+    '7d': 7 * 24 * 60 * 60 * 1000,
+    'all': Infinity,
+  };
+  const windowMs = windowMsByRange[windowRange] ?? Infinity;
+  return Number.isFinite(windowMs) ? now - windowMs : null;
+}
+
+function applyWindowFilter(items, cutoff) {
+  if (cutoff == null) return items;
+  return items.filter((item) => Number.isFinite(item.pubDate) && item.pubDate >= cutoff);
+}
+
+function withWindowAdjustedSources(sources, windowRange) {
+  if (windowRange === 'all') return sources;
+  const whenToken = WINDOW_TO_GOOGLE_WHEN[windowRange];
+  if (!whenToken) return sources;
+
+  return sources.map((source) => {
+    if (!source.url.includes('news.google.com/rss/search?')) return source;
+    try {
+      const parsed = new URL(source.url);
+      const currentQuery = parsed.searchParams.get('q') || '';
+      const withoutWhen = currentQuery.replace(/\s+when:\d+[hdw]\b/gi, '').trim();
+      parsed.searchParams.set('q', `${withoutWhen} ${whenToken}`.trim());
+      return { ...source, url: parsed.toString() };
+    } catch {
+      return source;
+    }
+  });
+}
+
 function dedupeItems(items) {
   const deduped = [];
   const seen = new Set();
@@ -510,14 +561,12 @@ function buildRss(items, topic) {
 }
 
 export default async function handler(req) {
-  if (isDisallowedOrigin(req)) {
-    return new Response(JSON.stringify({ error: 'Origin not allowed' }), {
-      status: 403,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  }
-
-  const cors = getCorsHeaders(req, 'GET, OPTIONS');
+  const requestOrigin = req.headers.get('origin') || '';
+  const cors = {
+    ...getCorsHeaders(req, 'GET, OPTIONS'),
+    // Public read-only endpoint: allow cross-origin readers (desktop/web embeds).
+    'Access-Control-Allow-Origin': requestOrigin || '*',
+  };
 
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: cors });
@@ -533,14 +582,16 @@ export default async function handler(req) {
   const requestUrl = new URL(req.url);
   const requestedTopic = (requestUrl.searchParams.get('topic') || 'general').toLowerCase();
   const topic = SUPPORTED_TOPICS.has(requestedTopic) ? requestedTopic : 'general';
+  const windowRange = normalizeWindow(requestUrl.searchParams.get('window'));
+  const windowCutoff = getWindowCutoff(windowRange);
   const limit = clampLimit(Number(requestUrl.searchParams.get('limit')));
   const rawSourceCap = requestUrl.searchParams.get('sourceCap');
   const sourceCap = clampSourceCap(rawSourceCap == null ? Number.NaN : Number(rawSourceCap));
 
-  const primarySources = getSourcesForTopic(topic);
+  const primarySources = withWindowAdjustedSources(getSourcesForTopic(topic), windowRange);
 
   try {
-    let aggregated = await fetchAggregatedItems(primarySources);
+    let aggregated = applyWindowFilter(await fetchAggregatedItems(primarySources), windowCutoff);
     let deduped = dedupeItems(aggregated);
     let ranked = rankAndFilterItemsForTopic(deduped, topic);
 
@@ -552,12 +603,12 @@ export default async function handler(req) {
       for (const fallbackTopic of fallbackTopics) {
         if (ranked.length >= targetMinItems) break;
 
-        const fallbackSources = getSourcesForTopic(fallbackTopic)
+        const fallbackSources = withWindowAdjustedSources(getSourcesForTopic(fallbackTopic), windowRange)
           .filter((source) => !primaryUrls.has(source.url));
         if (fallbackSources.length === 0) continue;
 
         const fallbackItems = await fetchAggregatedItems(fallbackSources);
-        aggregated = aggregated.concat(fallbackItems);
+        aggregated = applyWindowFilter(aggregated.concat(fallbackItems), windowCutoff);
         deduped = dedupeItems(aggregated);
         ranked = rankAndFilterItemsForTopic(deduped, topic);
       }
@@ -585,9 +636,33 @@ export default async function handler(req) {
     });
   } catch (error) {
     console.error('[api/nepal-news] aggregation failed:', error);
-    return new Response(JSON.stringify({ error: 'Failed to aggregate Nepal feeds' }), {
-      status: 502,
-      headers: { 'Content-Type': 'application/json', ...cors },
-    });
+    try {
+      // Emergency path: return best-effort RSS (never hard-fail the dashboard panel).
+      const emergencySources = withWindowAdjustedSources(getSourcesForTopic('general').slice(0, 6), windowRange);
+      const emergencyItems = applyWindowFilter(await fetchAggregatedItems(emergencySources), windowCutoff);
+      const dedupedEmergency = dedupeItems(emergencyItems).sort((a, b) => b.pubDate - a.pubDate);
+      const emergencyRss = buildRss(dedupedEmergency.slice(0, Math.min(limit, 30)), topic);
+      return new Response(emergencyRss, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=60, s-maxage=60, stale-while-revalidate=120',
+          'X-WorldMonitor-Mode': 'fallback',
+          ...cors,
+        },
+      });
+    } catch (fallbackError) {
+      console.error('[api/nepal-news] fallback aggregation failed:', fallbackError);
+      const emptyRss = buildRss([], topic);
+      return new Response(emptyRss, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=30, s-maxage=30',
+          'X-WorldMonitor-Mode': 'empty-fallback',
+          ...cors,
+        },
+      });
+    }
   }
 }

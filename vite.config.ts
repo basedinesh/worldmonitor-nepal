@@ -4,6 +4,7 @@ import { resolve, dirname, extname } from 'path';
 import { mkdir, readFile, writeFile } from 'fs/promises';
 import { brotliCompress } from 'zlib';
 import { promisify } from 'util';
+import { pathToFileURL } from 'url';
 import pkg from './package.json';
 
 const isE2E = process.env.VITE_E2E === '1';
@@ -505,7 +506,9 @@ function nepalNewsPlugin(): Plugin {
         try {
           let cachedHandler = handlerByPrefix.get(matchedPrefix) ?? null;
           if (!cachedHandler) {
-            const mod = await import(moduleByPrefix.get(matchedPrefix)!);
+            const modulePath = moduleByPrefix.get(matchedPrefix)!;
+            const moduleUrl = pathToFileURL(resolve(process.cwd(), modulePath)).href;
+            const mod = await import(moduleUrl);
             cachedHandler = mod.default;
             handlerByPrefix.set(matchedPrefix, cachedHandler);
           }

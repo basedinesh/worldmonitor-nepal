@@ -12,6 +12,10 @@ type CachedResponsePayload = {
   body: string;
 };
 
+export interface FetchWithProxyOptions {
+  skipCache?: boolean;
+}
+
 // In production browser deployments, routes are handled by Vercel serverless functions.
 // In local dev, Vite proxy handles these routes.
 // In Tauri desktop mode, route requests need an absolute remote host.
@@ -58,8 +62,8 @@ function toResponse(payload: CachedResponsePayload): Response {
   });
 }
 
-async function fetchAndPersist(url: string): Promise<Response> {
-  const response = await fetch(proxyUrl(url));
+async function fetchAndPersist(url: string, requestInit?: RequestInit): Promise<Response> {
+  const response = await fetch(proxyUrl(url), requestInit);
   if (response.ok && shouldPersistResponse(url)) {
     try {
       const body = await response.clone().text();
@@ -71,9 +75,13 @@ async function fetchAndPersist(url: string): Promise<Response> {
   return response;
 }
 
-export async function fetchWithProxy(url: string): Promise<Response> {
+export async function fetchWithProxy(url: string, options: FetchWithProxyOptions = {}): Promise<Response> {
   if (!shouldPersistResponse(url)) {
-    return fetch(proxyUrl(url));
+    return fetch(proxyUrl(url), options.skipCache ? { cache: 'no-store' } : undefined);
+  }
+
+  if (options.skipCache) {
+    return fetchAndPersist(url, { cache: 'no-store' });
   }
 
   const cacheKey = buildResponseCacheKey(url);

@@ -61,6 +61,12 @@ function makeRequest(query = '') {
   return new Request(`https://worldmonitor.app/api/nepal-news${query}`);
 }
 
+function makeRequestWithOrigin(query = '', origin = 'https://desktop.internal') {
+  return new Request(`https://worldmonitor.app/api/nepal-news${query}`, {
+    headers: { Origin: origin },
+  });
+}
+
 test('aggregates and deduplicates Nepal feed items', async (t) => {
   const originalFetch = globalThis.fetch;
 
@@ -183,4 +189,58 @@ test('filters off-topic stories for economy topic', async (t) => {
   const xml = await response.text();
   assert.match(xml, /NEPSE index rises as banking and hydropower shares gain/);
   assert.ok(!/Iran nears deal to buy supersonic anti-ship missiles/.test(xml));
+});
+
+test('respects explicit 48h window filtering', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const now = Date.now();
+  const within48h = new Date(now - 6 * 60 * 60 * 1000).toUTCString();
+  const olderThan48h = new Date(now - 72 * 60 * 60 * 1000).toUTCString();
+  const SAMPLE_WINDOW = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <item>
+    <title>Nepal India relation sees new summit in Kathmandu</title>
+    <link>https://example.com/asia/recent</link>
+    <pubDate>${within48h}</pubDate>
+    <source>Nepal News</source>
+  </item>
+  <item>
+    <title>Nepal India relation sees archival policy review</title>
+    <link>https://example.com/asia/old</link>
+    <pubDate>${olderThan48h}</pubDate>
+    <source>Nepal News</source>
+  </item>
+</channel></rss>`;
+
+  globalThis.fetch = async () => new Response(SAMPLE_WINDOW, {
+    status: 200,
+    headers: { 'Content-Type': 'application/xml' },
+  });
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const response = await handler(makeRequest('?topic=asia&limit=10&window=48h'));
+  assert.equal(response.status, 200);
+  const xml = await response.text();
+
+  assert.match(xml, /new summit in Kathmandu/);
+  assert.ok(!/archival policy review/.test(xml));
+});
+
+test('allows unknown origins for public read-only Nepal feed endpoint', async (t) => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(EMPTY_RSS, {
+    status: 200,
+    headers: { 'Content-Type': 'application/xml' },
+  });
+
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const response = await handler(makeRequestWithOrigin('?topic=general&limit=10', 'https://desktop.internal'));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('access-control-allow-origin'), 'https://desktop.internal');
 });

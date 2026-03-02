@@ -1,4 +1,4 @@
-import type { NewsItem, Monitor, PanelConfig, MapLayers, RelatedAsset, InternetOutage, SocialUnrestEvent, MilitaryFlight, MilitaryVessel, MilitaryFlightCluster, MilitaryVesselCluster, CyberThreat } from '@/types';
+import type { Feed, NewsItem, Monitor, PanelConfig, MapLayers, RelatedAsset, InternetOutage, SocialUnrestEvent, MilitaryFlight, MilitaryVessel, MilitaryFlightCluster, MilitaryVesselCluster, CyberThreat } from '@/types';
 import {
   FEEDS,
   INTEL_SOURCES,
@@ -24,6 +24,7 @@ import { ingestProtests, ingestFlights, ingestVessels, ingestEarthquakes, detect
 import { signalAggregator } from '@/services/signal-aggregator';
 import { updateAndCheck } from '@/services/temporal-baseline';
 import { fetchAllFires, flattenFires, computeRegionStats, toMapFires } from '@/services/wildfires';
+import type { FireRegionStats, MapFire } from '@/services/wildfires';
 import { SatelliteFiresPanel } from '@/components/SatelliteFiresPanel';
 import { analyzeFlightsForSurge, surgeAlertToSignal, detectForeignMilitaryPresence, foreignPresenceToSignal, type TheaterPostureSummary } from '@/services/military-surge';
 import { fetchCachedTheaterPosture } from '@/services/cached-theater-posture';
@@ -113,7 +114,7 @@ import {
   localizeNewsForView,
 } from '@/services/focus-localization';
 
-import type { MarketData, ClusteredEvent } from '@/types';
+import type { MarketData, ClusteredEvent, UcdpGeoEvent, PopulationExposure, NaturalEvent } from '@/types';
 import type { PredictionMarket } from '@/services/prediction';
 
 type IntlDisplayNamesCtor = new (
@@ -136,6 +137,25 @@ const DESKTOP_BUILD_VARIANT: DesktopBuildVariant = (
     : 'full'
 );
 
+const NEPAL_FOCUS_REGION_CODES = ['NP', 'IN', 'BD', 'BT', 'PK', 'CN', 'MM'] as const;
+const NEPAL_FOCUS_COUNTRY_TERMS = ['nepal', 'india', 'pakistan', 'bangladesh', 'bhutan', 'china', 'myanmar', 'south asia', 'himalaya'] as const;
+
+interface CommodityPanelQuote {
+  display: string;
+  price: number | null;
+  change: number | null;
+  sparkline?: number[];
+}
+
+interface ExposureSeedEvent {
+  id: string;
+  name: string;
+  type: string;
+  lat: number;
+  lon: number;
+  severity: number;
+}
+
 export interface CountryBriefSignals {
   protests: number;
   militaryFlights: number;
@@ -157,6 +177,7 @@ export class App {
   private newsPanels: Record<string, NewsPanel> = {};
   private allNews: NewsItem[] = [];
   private newsByCategory: Record<string, NewsItem[]> = {};
+  private sourceNewsByCategory: Record<string, NewsItem[]> = {};
   private activeMapView: MapView = 'global';
   private currentTimeRange: TimeRange = '7d';
   private monitors: Monitor[];
@@ -173,9 +194,19 @@ export class App {
   private latestPredictions: PredictionMarket[] = [];
   private latestMarkets: MarketData[] = [];
   private latestClusters: ClusteredEvent[] = [];
+  private latestHeatmapData: Array<{ name: string; change: number | null }> = [];
+  private latestCommodityQuotes: CommodityPanelQuote[] = [];
+  private latestUcdpEvents: UcdpGeoEvent[] = [];
+  private latestPopulationExposures: PopulationExposure[] = [];
+  private latestFireStats: FireRegionStats[] = [];
+  private latestFireMapData: MapFire[] = [];
+  private latestFireTotalCount = 0;
   private readonly applyTimeRangeFilterToNewsPanelsDebounced = debounce(() => {
     this.applyTimeRangeFilterToNewsPanels();
   }, 120);
+  private readonly reloadNewsForTimeRangeDebounced = debounce(() => {
+    void this.loadNews();
+  }, 300);
   private isPlaybackMode = false;
   private initialUrlState: ParsedMapUrlState | null = null;
   private inFlight: Set<string> = new Set();
@@ -2447,6 +2478,7 @@ export class App {
     this.map.onTimeRangeChanged((range) => {
       this.currentTimeRange = range;
       this.applyTimeRangeFilterToNewsPanelsDebounced();
+      this.reloadNewsForTimeRangeDebounced();
     });
 
     this.applyPanelSettings();
@@ -3323,10 +3355,22 @@ export class App {
     return labels[range];
   }
 
-  private getLocalizedNewsItemsForCategory(category: string, items: NewsItem[]): NewsItem[] {
-    const asiaFallback = category === 'asia'
-      ? (this.newsByCategory['politics'] ?? this.newsByCategory['middleeast'])
-      : this.newsByCategory['asia'];
+  private getSourceNewsItems(category: string): NewsItem[] {
+    return this.sourceNewsByCategory[category] ?? this.newsByCategory[category] ?? [];
+  }
+
+  private getLocalizedNewsItemsForCategory(
+    category: string,
+    items: NewsItem[],
+    range: TimeRange = this.currentTimeRange
+  ): NewsItem[] {
+    const asiaFallbackSource = category === 'asia'
+      ? (this.getSourceNewsItems('politics').length > 0
+        ? this.getSourceNewsItems('politics')
+        : this.getSourceNewsItems('middleeast'))
+      : this.getSourceNewsItems('asia');
+    const asiaFallback = this.filterItemsByTimeRange(asiaFallbackSource, range);
+
     return localizeNewsForView(items, {
       view: this.activeMapView,
       asiaFallback,
@@ -3358,26 +3402,6 @@ export class App {
       : `${source}|${normalizedTitle}`;
   }
 
-  private getNepalCategoryMinimumItems(category: string): number {
-    const minimums: Record<string, number> = {
-      intel: 3,
-      politics: 3,
-      gov: 3,
-      asia: 3,
-      middleeast: 2,
-      africa: 2,
-      latam: 2,
-      energy: 2,
-      thinktanks: 2,
-      finance: 2,
-      financial: 2,
-      tech: 2,
-      ai: 2,
-      layoffs: 2,
-    };
-    return minimums[category] ?? 2;
-  }
-
   private dedupeNepalNewsAcrossCategories(): void {
     if (!isNepalLocalizedView(this.activeMapView)) return;
 
@@ -3387,12 +3411,13 @@ export class App {
     ];
     const categories = Array.from(new Set([
       ...priorityOrder,
+      ...Object.keys(this.sourceNewsByCategory),
       ...Object.keys(this.newsByCategory),
     ]));
     const seen = new Set<string>();
 
     for (const category of categories) {
-      const items = this.newsByCategory[category];
+      const items = this.getSourceNewsItems(category);
       if (!items || items.length === 0) continue;
 
       const inCategorySeen = new Set<string>();
@@ -3405,21 +3430,32 @@ export class App {
 
       const crossCategoryUnique = inCategoryUnique.filter((item) => {
         const key = this.getNepalNewsIdentityKey(item);
-        if (!key) return false;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
+        return Boolean(key) && !seen.has(key);
+      });
+
+      const inRangeUnique = this.filterItemsByTimeRange(inCategoryUnique, this.currentTimeRange);
+      const inRangeCrossCategory = inRangeUnique.filter((item) => {
+        const key = this.getNepalNewsIdentityKey(item);
+        return Boolean(key) && !seen.has(key);
       });
 
       // Prefer strict cross-category uniqueness to avoid the same headlines
-      // appearing in multiple Nepal-focus panels. If a category would become
-      // empty after dedupe, retain only its top local item as a hard fallback.
-      const categoryItems = crossCategoryUnique.length > 0
-        ? crossCategoryUnique
-        : inCategoryUnique.slice(0, 1);
+      // appearing in multiple Nepal-focus panels.
+      // Prefer in-range uniqueness first so shorter windows (e.g. 48h) stay populated.
+      const categoryItems = inRangeCrossCategory.length > 0
+        ? inRangeCrossCategory
+        : crossCategoryUnique.length > 0
+          ? crossCategoryUnique
+          : inRangeUnique.length > 0
+            ? inRangeUnique.slice(0, 1)
+            : inCategoryUnique.slice(0, 1);
 
-      this.newsByCategory[category] = categoryItems;
-      this.renderNewsForCategory(category, categoryItems);
+      for (const item of categoryItems) {
+        const key = this.getNepalNewsIdentityKey(item);
+        if (key) seen.add(key);
+      }
+
+      this.renderNewsForCategory(category, categoryItems, { persistSource: false });
     }
   }
 
@@ -3427,14 +3463,245 @@ export class App {
     category: string,
     feeds: typeof FEEDS[keyof typeof FEEDS]
   ): typeof FEEDS[keyof typeof FEEDS] {
-    if (!isNepalLocalizedView(this.activeMapView)) return feeds;
-    const override = NEPAL_FOCUS_FEED_OVERRIDES[category];
-    return (override && override.length > 0) ? override : feeds;
+    const selected = isNepalLocalizedView(this.activeMapView)
+      ? (NEPAL_FOCUS_FEED_OVERRIDES[category] && NEPAL_FOCUS_FEED_OVERRIDES[category]!.length > 0
+        ? NEPAL_FOCUS_FEED_OVERRIDES[category]!
+        : feeds)
+      : feeds;
+    const nepalWindowed = this.withActiveTimeRangeForNepalFeeds(selected);
+    return this.withExplicitTimeRangeForGoogleFeeds(nepalWindowed, this.currentTimeRange);
   }
 
   private getIntelSourcesForActiveView() {
-    if (isNepalLocalizedView(this.activeMapView)) return NEPAL_INTEL_SOURCES;
-    return INTEL_SOURCES;
+    const selected = isNepalLocalizedView(this.activeMapView) ? NEPAL_INTEL_SOURCES : INTEL_SOURCES;
+    const nepalWindowed = this.withActiveTimeRangeForNepalFeeds(selected);
+    return this.withExplicitTimeRangeForGoogleFeeds(nepalWindowed, this.currentTimeRange);
+  }
+
+  private withActiveTimeRangeForNepalFeeds<T extends Feed>(feeds: T[]): T[] {
+    let changed = false;
+    const adjusted = feeds.map((feed) => {
+      const next = this.withActiveTimeRangeForNepalFeed(feed);
+      if (next !== feed) changed = true;
+      return next as T;
+    });
+    return changed ? adjusted : feeds;
+  }
+
+  private withActiveTimeRangeForNepalFeed<T extends Feed>(feed: T): T {
+    if (typeof feed.url === 'string') {
+      const nextUrl = this.withNepalFeedTimeRange(feed.url, this.currentTimeRange);
+      return nextUrl === feed.url ? feed : ({ ...feed, url: nextUrl } as T);
+    }
+
+    let changed = false;
+    const nextUrls: Record<string, string> = {};
+    for (const [lang, url] of Object.entries(feed.url)) {
+      const next = this.withNepalFeedTimeRange(url, this.currentTimeRange);
+      if (next !== url) changed = true;
+      nextUrls[lang] = next;
+    }
+
+    return changed ? ({ ...feed, url: nextUrls } as T) : feed;
+  }
+
+  private withNepalFeedTimeRange(url: string, range: TimeRange): string {
+    if (!url.includes('/api/nepal-news')) return url;
+    try {
+      const parsed = new URL(url, window.location.origin);
+      parsed.searchParams.set('window', range);
+      if (url.startsWith('/')) {
+        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      }
+      return parsed.toString();
+    } catch {
+      return url;
+    }
+  }
+
+  private getGoogleWhenToken(range: TimeRange): string | null {
+    const whenByRange: Record<TimeRange, string | null> = {
+      '1h': 'when:1h',
+      '6h': 'when:6h',
+      '24h': 'when:1d',
+      '48h': 'when:2d',
+      '7d': 'when:7d',
+      'all': null,
+    };
+    return whenByRange[range];
+  }
+
+  private applyGoogleWhenToQuery(query: string, range: TimeRange): string {
+    const withoutWhen = query.replace(/\s+when:\d+[hdw]\b/gi, '').trim();
+    const whenToken = this.getGoogleWhenToken(range);
+    return whenToken ? `${withoutWhen} ${whenToken}`.trim() : withoutWhen;
+  }
+
+  private withGoogleFeedTimeRange(url: string, range: TimeRange): string {
+    try {
+      const parsed = new URL(url, window.location.origin);
+
+      if (parsed.pathname === '/api/rss-proxy') {
+        const innerRaw = parsed.searchParams.get('url');
+        if (!innerRaw) return url;
+        const inner = new URL(innerRaw);
+        if (inner.hostname !== 'news.google.com' || !inner.pathname.startsWith('/rss/search')) return url;
+        const q = inner.searchParams.get('q');
+        if (!q) return url;
+        inner.searchParams.set('q', this.applyGoogleWhenToQuery(q, range));
+        parsed.searchParams.set('url', inner.toString());
+        return url.startsWith('/') ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
+      }
+
+      if (parsed.hostname !== 'news.google.com' || !parsed.pathname.startsWith('/rss/search')) return url;
+      const q = parsed.searchParams.get('q');
+      if (!q) return url;
+      parsed.searchParams.set('q', this.applyGoogleWhenToQuery(q, range));
+      return url.startsWith('/') ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
+    } catch {
+      return url;
+    }
+  }
+
+  private withExplicitTimeRangeForGoogleFeeds<T extends Feed>(feeds: T[], range: TimeRange): T[] {
+    let changed = false;
+    const adjusted = feeds.map((feed) => {
+      if (typeof feed.url === 'string') {
+        const nextUrl = this.withGoogleFeedTimeRange(feed.url, range);
+        if (nextUrl === feed.url) return feed;
+        changed = true;
+        return { ...feed, url: nextUrl } as T;
+      }
+
+      let localChanged = false;
+      const nextUrls: Record<string, string> = {};
+      for (const [lang, url] of Object.entries(feed.url)) {
+        const next = this.withGoogleFeedTimeRange(url, range);
+        if (next !== url) localChanged = true;
+        nextUrls[lang] = next;
+      }
+
+      if (!localChanged) return feed;
+      changed = true;
+      return { ...feed, url: nextUrls } as T;
+    });
+
+    return changed ? adjusted : feeds;
+  }
+
+  private withExplicitTimeRangeForNepalFeeds<T extends Feed>(feeds: T[], range: TimeRange): T[] {
+    let changed = false;
+    const adjusted = feeds.map((feed) => {
+      if (typeof feed.url === 'string') {
+        const nextUrl = this.withNepalFeedTimeRange(feed.url, range);
+        if (nextUrl === feed.url) return feed;
+        changed = true;
+        return { ...feed, url: nextUrl } as T;
+      }
+
+      let localChanged = false;
+      const nextUrls: Record<string, string> = {};
+      for (const [lang, url] of Object.entries(feed.url)) {
+        const next = this.withNepalFeedTimeRange(url, range);
+        if (next !== url) localChanged = true;
+        nextUrls[lang] = next;
+      }
+      if (!localChanged) return feed;
+      changed = true;
+      return { ...feed, url: nextUrls } as T;
+    });
+    return changed ? adjusted : feeds;
+  }
+
+  private getWindowFallbackRanges(): TimeRange[] {
+    if (this.currentTimeRange === 'all') return [];
+    if (this.currentTimeRange === '7d') return ['all'];
+    return ['7d', 'all'];
+  }
+
+  private getMinimumItemsForWindow(category: string, range: TimeRange = this.currentTimeRange): number {
+    const baseByRange: Record<TimeRange, number> = {
+      '1h': 1,
+      '6h': 1,
+      '24h': 2,
+      '48h': 2,
+      '7d': 3,
+      'all': 4,
+    };
+    const priorityNepalCategories = new Set(['intel', 'politics', 'gov', 'asia']);
+    const boost = isNepalLocalizedView(this.activeMapView) && priorityNepalCategories.has(category) ? 1 : 0;
+    return baseByRange[range] + boost;
+  }
+
+  private getNewsIdentityKey(item: NewsItem): string {
+    const link = item.link?.trim().toLowerCase();
+    if (link) return link;
+    const fallback = `${item.source || ''}|${item.title || ''}`.toLowerCase().trim();
+    return fallback || this.getNepalNewsIdentityKey(item);
+  }
+
+  private mergeUniqueNewsItems(primary: NewsItem[], secondary: NewsItem[], limit?: number): NewsItem[] {
+    const out: NewsItem[] = [];
+    const seen = new Set<string>();
+    const pushIfUnique = (item: NewsItem) => {
+      const key = this.getNewsIdentityKey(item);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push(item);
+    };
+
+    primary.forEach(pushIfUnique);
+    for (const item of secondary) {
+      if (limit != null && out.length >= limit) break;
+      pushIfUnique(item);
+    }
+
+    return out;
+  }
+
+  private async fetchCategoryFeedsResilient(
+    feeds: Feed[],
+    onBatch: (items: NewsItem[]) => void,
+    options: { fallbackFeeds?: Feed[]; minimumItems?: number } = {}
+  ): Promise<NewsItem[]> {
+    const minimumItems = Math.max(1, options.minimumItems ?? 1);
+    let best = await fetchCategoryFeeds(feeds, { onBatch });
+    if (best.length >= minimumItems) return best;
+
+    // Immediate retry bypassing client-side response cache and feed cooldown state.
+    const forced = await fetchCategoryFeeds(feeds, { onBatch, forceRefresh: true });
+    if (forced.length > best.length) best = forced;
+    if (best.length >= minimumItems) return best;
+
+    if (isNepalLocalizedView(this.activeMapView)) {
+      // If short-window Nepal bundles are empty/unavailable, widen backend query windows
+      // and then let UI filtering keep only in-window items.
+      for (const fallbackRange of this.getWindowFallbackRanges()) {
+        const widenedFeeds = this.withExplicitTimeRangeForNepalFeeds(feeds, fallbackRange);
+        const widened = await fetchCategoryFeeds(widenedFeeds, { onBatch, forceRefresh: true });
+        if (widened.length > best.length) best = widened;
+        if (best.length >= minimumItems) return best;
+      }
+    }
+
+    const fallbackFeeds = options.fallbackFeeds ?? [];
+    if (fallbackFeeds.length > 0) {
+      const baseFallback = this.withExplicitTimeRangeForGoogleFeeds(fallbackFeeds, this.currentTimeRange);
+      const fallbackCurrentWindow = await fetchCategoryFeeds(baseFallback, { onBatch, forceRefresh: true });
+      if (fallbackCurrentWindow.length > best.length) best = fallbackCurrentWindow;
+      if (best.length >= minimumItems) return best;
+
+      if (isNepalLocalizedView(this.activeMapView)) {
+        for (const fallbackRange of this.getWindowFallbackRanges()) {
+          const widenedFallback = this.withExplicitTimeRangeForGoogleFeeds(fallbackFeeds, fallbackRange);
+          const fallbackWidened = await fetchCategoryFeeds(widenedFallback, { onBatch, forceRefresh: true });
+          if (fallbackWidened.length > best.length) best = fallbackWidened;
+          if (best.length >= minimumItems) return best;
+        }
+      }
+    }
+
+    return best;
   }
 
   private getLocalizedEmptyMessage(): string {
@@ -3502,31 +3769,68 @@ export class App {
     void this.loadPredictions();
   }
 
-  private renderNewsForCategory(category: string, items: NewsItem[]): void {
+  private renderNewsForCategory(
+    category: string,
+    items: NewsItem[],
+    options: { persistSource?: boolean } = {}
+  ): void {
+    const persistSource = options.persistSource ?? true;
+    if (persistSource) {
+      this.sourceNewsByCategory[category] = items;
+    }
     this.newsByCategory[category] = items;
     const panel = this.newsPanels[category];
     if (!panel) return;
-    const localizedItems = this.getLocalizedNewsItemsForCategory(category, items);
-    const filteredItems = this.filterItemsByTimeRange(localizedItems);
-    if (filteredItems.length === 0 && localizedItems.length > 0) {
+
+    // First constrain by active time window, then apply Nepal-focus localization.
+    // This prevents stale topical matches from eclipsing fresher in-window items.
+    const inWindowItems = this.filterItemsByTimeRange(items, this.currentTimeRange);
+    const localizedInWindow = this.getLocalizedNewsItemsForCategory(category, inWindowItems, this.currentTimeRange);
+    const minimumItems = this.getMinimumItemsForWindow(category, this.currentTimeRange);
+    let displayItems = localizedInWindow;
+
+    if (isNepalLocalizedView(this.activeMapView) && displayItems.length < minimumItems) {
+      const pooledSource = Object.values(this.sourceNewsByCategory).flat();
+      const pooledInWindow = this.filterItemsByTimeRange(pooledSource, this.currentTimeRange);
+      const localizedPooled = this.getLocalizedNewsItemsForCategory(category, pooledInWindow, this.currentTimeRange);
+      displayItems = this.mergeUniqueNewsItems(displayItems, localizedPooled, minimumItems);
+    }
+
+    if (displayItems.length < minimumItems) {
+      displayItems = this.mergeUniqueNewsItems(displayItems, inWindowItems, minimumItems);
+    }
+
+    if (displayItems.length > 0) {
+      panel.renderNews(displayItems);
+      return;
+    }
+
+    if (items.length > 0) {
       panel.renderFilteredEmpty(this.getLocalizedEmptyMessage());
       return;
     }
-    if (filteredItems.length === 0 && items.length > 0) {
-      panel.renderFilteredEmpty(this.getLocalizedEmptyMessage());
-      return;
-    }
-    panel.renderNews(filteredItems);
+    panel.renderNews([]);
   }
 
   private applyTimeRangeFilterToNewsPanels(): void {
-    Object.entries(this.newsByCategory).forEach(([category, items]) => {
-      this.renderNewsForCategory(category, items);
+    if (isNepalLocalizedView(this.activeMapView)) {
+      this.dedupeNepalNewsAcrossCategories();
+      return;
+    }
+
+    const sourceEntries = Object.entries(this.sourceNewsByCategory);
+    const entries = sourceEntries.length > 0 ? sourceEntries : Object.entries(this.newsByCategory);
+    entries.forEach(([category, items]) => {
+      this.renderNewsForCategory(category, items, { persistSource: false });
     });
   }
 
-  private async loadNewsCategory(category: string, feeds: typeof FEEDS.politics): Promise<NewsItem[]> {
-    const previousItems = this.newsByCategory[category] ?? [];
+  private async loadNewsCategory(
+    category: string,
+    feeds: Feed[],
+    fallbackFeeds: Feed[] = []
+  ): Promise<NewsItem[]> {
+    const previousItems = this.getSourceNewsItems(category);
     try {
       const panel = this.newsPanels[category];
       const renderIntervalMs = 100;
@@ -3538,6 +3842,7 @@ export class App {
       const enabledFeeds = (feeds ?? []).filter(f => !this.disabledSources.has(f.name));
       if (enabledFeeds.length === 0) {
         delete this.newsByCategory[category];
+        delete this.sourceNewsByCategory[category];
         if (panel) panel.showError(t('common.allSourcesDisabled'));
         this.statusPanel?.updateFeed(category.charAt(0).toUpperCase() + category.slice(1), {
           status: 'ok',
@@ -3548,7 +3853,7 @@ export class App {
 
       const flushPendingRender = () => {
         if (!pendingItems) return;
-        this.renderNewsForCategory(category, pendingItems);
+        this.renderNewsForCategory(category, pendingItems, { persistSource: false });
         pendingItems = null;
         lastRenderTime = Date.now();
       };
@@ -3574,11 +3879,12 @@ export class App {
         }
       };
 
-      const items = await fetchCategoryFeeds(enabledFeeds, {
-        onBatch: (partialItems) => {
-          scheduleRender(partialItems);
-          this.flashMapForNews(partialItems);
-        },
+      const items = await this.fetchCategoryFeedsResilient(enabledFeeds, (partialItems) => {
+        scheduleRender(partialItems);
+        this.flashMapForNews(partialItems);
+      }, {
+        fallbackFeeds: fallbackFeeds.filter(f => !this.disabledSources.has(f.name)),
+        minimumItems: this.getMinimumItemsForWindow(category, this.currentTimeRange),
       });
 
       const itemsToRender = items.length > 0 ? items : previousItems;
@@ -3633,7 +3939,11 @@ export class App {
     // Build categories dynamically from whatever feeds the current variant exports
     const categories = Object.entries(FEEDS)
       .filter((entry): entry is [string, typeof FEEDS[keyof typeof FEEDS]] => Array.isArray(entry[1]))
-      .map(([key, feeds]) => ({ key, feeds: this.getCategoryFeedsForActiveView(key, feeds) }))
+      .map(([key, baseFeeds]) => ({
+        key,
+        feeds: this.getCategoryFeedsForActiveView(key, baseFeeds),
+        fallbackFeeds: this.withExplicitTimeRangeForGoogleFeeds(baseFeeds, this.currentTimeRange),
+      }))
       .filter(({ feeds }) => feeds.length > 0);
 
     // Stage category fetches to avoid startup bursts and API pressure in all variants.
@@ -3643,7 +3953,7 @@ export class App {
     for (let i = 0; i < categories.length; i += categoryConcurrency) {
       const chunk = categories.slice(i, i + categoryConcurrency);
       const chunkResults = await Promise.allSettled(
-        chunk.map(({ key, feeds }) => this.loadNewsCategory(key, feeds))
+        chunk.map(({ key, feeds, fallbackFeeds }) => this.loadNewsCategory(key, feeds, fallbackFeeds))
       );
       categoryResults.push(...chunkResults);
     }
@@ -3665,10 +3975,20 @@ export class App {
       const intelPanel = this.newsPanels['intel'];
       if (enabledIntelSources.length === 0) {
         delete this.newsByCategory['intel'];
+        delete this.sourceNewsByCategory['intel'];
         if (intelPanel) intelPanel.showError(t('common.allIntelSourcesDisabled'));
         this.statusPanel?.updateFeed('Intel', { status: 'ok', itemCount: 0 });
       } else {
-        const intelResult = await Promise.allSettled([fetchCategoryFeeds(enabledIntelSources)]);
+        const intelResult = await Promise.allSettled([
+          this.fetchCategoryFeedsResilient(enabledIntelSources, (partialItems) => {
+            this.renderNewsForCategory('intel', partialItems, { persistSource: false });
+            this.flashMapForNews(partialItems);
+          }, {
+            fallbackFeeds: this.withExplicitTimeRangeForGoogleFeeds(INTEL_SOURCES, this.currentTimeRange)
+              .filter(f => !this.disabledSources.has(f.name)),
+            minimumItems: this.getMinimumItemsForWindow('intel', this.currentTimeRange),
+          }),
+        ]);
         if (intelResult[0]?.status === 'fulfilled') {
           const intel = intelResult[0].value;
           this.renderNewsForCategory('intel', intel);
@@ -3684,6 +4004,7 @@ export class App {
           this.flashMapForNews(intel);
         } else {
           delete this.newsByCategory['intel'];
+          delete this.sourceNewsByCategory['intel'];
           console.error('[App] Intel feed failed:', intelResult[0]?.reason);
         }
       }
@@ -3741,6 +4062,264 @@ export class App {
     }
   }
 
+  private getExposureRadiusForType(type: string): number {
+    switch (type) {
+      case 'earthquake':
+      case 'flood':
+      case 'severeStorms':
+        return 100;
+      case 'fire':
+      case 'wildfire':
+        return 30;
+      default:
+        return 50;
+    }
+  }
+
+  private isNepalRegionalCountry(country?: string): boolean {
+    if (!country) return false;
+    const normalized = country.toLowerCase();
+    return NEPAL_FOCUS_COUNTRY_TERMS.some((term) => normalized.includes(term));
+  }
+
+  private isNepalRegionalPoint(lat: number, lon: number): boolean {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+    if (this.isInCountry(lat, lon, 'NP')) return true;
+    const hit = getCountryAtCoordinates(lat, lon, [...NEPAL_FOCUS_REGION_CODES]);
+    return !!hit && NEPAL_FOCUS_REGION_CODES.includes(hit.code as (typeof NEPAL_FOCUS_REGION_CODES)[number]);
+  }
+
+  private isNepalRegionalSignal(lat: number, lon: number, country?: string): boolean {
+    return this.isNepalRegionalPoint(lat, lon) || this.isNepalRegionalCountry(country);
+  }
+
+  private buildHeatmapFallbackFromMarkets(markets: MarketData[]): Array<{ name: string; change: number | null }> {
+    return markets
+      .filter((item) => typeof item.change === 'number' && Number.isFinite(item.change))
+      .slice(0, 10)
+      .map((item) => ({ name: item.display, change: item.change }));
+  }
+
+  private async buildNepalCommodityFallbackQuotes(): Promise<CommodityPanelQuote[]> {
+    try {
+      const indicators = await fetchNepalEconomicIndicators();
+      const labelForIndicator = (id: string, name: string): string => {
+        if (id === 'USDNPR') return 'USD/NPR';
+        if (id === 'EURNPR') return 'EUR/NPR';
+        if (id === 'INR100') return 'INR/NPR';
+        if (id === 'NEPSE') return 'NEPSE';
+        return name.length > 18 ? id : name;
+      };
+
+      const preferred = ['USDNPR', 'EURNPR', 'INR100', 'NEPSE'];
+      const prioritized = indicators
+        .filter((item) => preferred.includes(item.id) && typeof item.value === 'number' && Number.isFinite(item.value))
+        .map((item) => ({
+          display: labelForIndicator(item.id, item.name),
+          price: item.value,
+          change: item.changePercent,
+        }));
+
+      if (prioritized.length > 0) {
+        return prioritized;
+      }
+    } catch {
+      // Fall through to market-based fallback.
+    }
+
+    return this.latestMarkets
+      .filter((item) => typeof item.price === 'number' && Number.isFinite(item.price))
+      .slice(0, 6)
+      .map((item) => ({
+        display: item.display,
+        price: item.price,
+        change: item.change,
+        sparkline: item.sparkline,
+      }));
+  }
+
+  private getUcdpTypeForProtest(event: SocialUnrestEvent): UcdpGeoEvent['type_of_violence'] {
+    if ((event.fatalities ?? 0) > 0) return 'state-based';
+    if (event.eventType === 'riot' || event.eventType === 'civil_unrest') return 'non-state';
+    return 'one-sided';
+  }
+
+  private buildUcdpFallbackFromProtests(protests: SocialUnrestEvent[], minimumCount = 6): UcdpGeoEvent[] {
+    const scoped = isNepalLocalizedView(this.activeMapView)
+      ? protests.filter((event) => this.isNepalRegionalSignal(event.lat, event.lon, event.country))
+      : protests;
+    const sorted = scoped.slice().sort((a, b) => b.time.getTime() - a.time.getTime());
+    const mapped = sorted.slice(0, 30).map((event, index) => {
+      const fatalities = Math.max(0, event.fatalities ?? 0);
+      const date = event.time.toISOString().slice(0, 10);
+      return {
+        id: `fallback-${event.id || index}`,
+        date_start: date,
+        date_end: date,
+        latitude: event.lat,
+        longitude: event.lon,
+        country: event.country || 'Nepal',
+        side_a: event.actors?.[0] || 'Civilians',
+        side_b: event.actors?.[1] || 'Authorities',
+        deaths_best: fatalities,
+        deaths_low: Math.max(0, Math.floor(fatalities * 0.7)),
+        deaths_high: Math.max(fatalities, Math.ceil(fatalities * 1.3)),
+        type_of_violence: this.getUcdpTypeForProtest(event),
+        source_original: `Fallback (${event.sourceType.toUpperCase()})`,
+      };
+    });
+
+    if (mapped.length >= minimumCount) return mapped;
+    if (this.latestUcdpEvents.length === 0) return mapped;
+
+    const seen = new Set(mapped.map((event) => event.id));
+    const toppedUp = mapped.slice();
+    for (const prior of this.latestUcdpEvents) {
+      if (seen.has(prior.id)) continue;
+      if (
+        isNepalLocalizedView(this.activeMapView) &&
+        !this.isNepalRegionalSignal(prior.latitude, prior.longitude, prior.country)
+      ) {
+        continue;
+      }
+      toppedUp.push(prior);
+      seen.add(prior.id);
+      if (toppedUp.length >= minimumCount) break;
+    }
+    return toppedUp;
+  }
+
+  private async getNepalNaturalEvents(days = 7): Promise<NaturalEvent[]> {
+    if (this.intelligenceCache.naturalEvents && this.intelligenceCache.naturalEvents.length > 0) {
+      return this.intelligenceCache.naturalEvents;
+    }
+    const fetched = await fetchNaturalEvents(days);
+    if (fetched.length > 0) this.intelligenceCache.naturalEvents = fetched;
+    return fetched;
+  }
+
+  private async buildNepalFireFallbackFromNaturalEvents():
+    Promise<{ stats: FireRegionStats[]; mapData: MapFire[]; totalCount: number } | null> {
+    const naturalEvents = await this.getNepalNaturalEvents(7);
+    const wildfireEvents = naturalEvents
+      .filter((event) => event.category === 'wildfires')
+      .filter((event) => this.isNepalRegionalSignal(event.lat, event.lon, event.title))
+      .slice(0, 40);
+
+    if (wildfireEvents.length === 0) return null;
+
+    const mapData: MapFire[] = wildfireEvents.map((event) => {
+      const country = getCountryAtCoordinates(event.lat, event.lon, [...NEPAL_FOCUS_REGION_CODES]);
+      const frp = Math.max(12, Math.round(event.magnitude ?? 26));
+      const brightness = Math.min(430, 330 + frp);
+      return {
+        lat: event.lat,
+        lon: event.lon,
+        brightness,
+        frp,
+        confidence: event.category === 'wildfires' ? 70 : 50,
+        region: country?.name || 'South Asia',
+        acq_date: event.date.toISOString().slice(0, 10),
+        daynight: 'D',
+      };
+    });
+
+    const byRegion = new Map<string, { fireCount: number; totalFrp: number; highIntensityCount: number }>();
+    for (const fire of mapData) {
+      const existing = byRegion.get(fire.region) || { fireCount: 0, totalFrp: 0, highIntensityCount: 0 };
+      existing.fireCount += 1;
+      existing.totalFrp += fire.frp;
+      if (fire.brightness > 360) existing.highIntensityCount += 1;
+      byRegion.set(fire.region, existing);
+    }
+
+    const stats: FireRegionStats[] = [...byRegion.entries()]
+      .map(([region, aggregate]) => ({
+        region,
+        fires: [],
+        fireCount: aggregate.fireCount,
+        totalFrp: aggregate.totalFrp,
+        highIntensityCount: aggregate.highIntensityCount,
+      }))
+      .sort((a, b) => b.fireCount - a.fireCount);
+
+    return {
+      stats,
+      mapData,
+      totalCount: mapData.length,
+    };
+  }
+
+  private async buildPopulationExposureSeedEvents(
+    ucdpEvents: UcdpGeoEvent[],
+    protestEvents: SocialUnrestEvent[],
+  ): Promise<ExposureSeedEvent[]> {
+    const seeds: ExposureSeedEvent[] = [
+      ...protestEvents.slice(0, 14).map((event) => ({
+        id: `protest-${event.id}`,
+        name: event.title || 'Protest',
+        type: 'conflict',
+        lat: event.lat,
+        lon: event.lon,
+        severity: Math.max(1, event.fatalities ?? (event.severity === 'high' ? 8 : event.severity === 'medium' ? 4 : 2)),
+      })),
+      ...ucdpEvents.slice(0, 14).map((event) => ({
+        id: `ucdp-${event.id}`,
+        name: `${event.side_a} vs ${event.side_b}`,
+        type: event.type_of_violence,
+        lat: event.latitude,
+        lon: event.longitude,
+        severity: Math.max(1, event.deaths_best || 1),
+      })),
+    ];
+
+    if (isNepalLocalizedView(this.activeMapView)) {
+      const naturalEvents = await this.getNepalNaturalEvents(14);
+      const disasterEvents = naturalEvents
+        .filter((event) => ['wildfires', 'floods', 'severeStorms', 'landslides'].includes(event.category))
+        .filter((event) => this.isNepalRegionalSignal(event.lat, event.lon, event.title))
+        .slice(0, 8)
+        .map((event) => ({
+          id: `natural-${event.id}`,
+          name: event.title,
+          type: event.category === 'wildfires' ? 'wildfire' : event.category,
+          lat: event.lat,
+          lon: event.lon,
+          severity: Math.max(1, event.magnitude ?? 3),
+        }));
+      seeds.push(...disasterEvents);
+    }
+
+    const deduped = new Map<string, ExposureSeedEvent>();
+    for (const event of seeds) {
+      if (!Number.isFinite(event.lat) || !Number.isFinite(event.lon)) continue;
+      if (isNepalLocalizedView(this.activeMapView) && !this.isNepalRegionalSignal(event.lat, event.lon, event.name)) continue;
+      const key = `${event.type}:${event.lat.toFixed(2)}:${event.lon.toFixed(2)}:${event.name.slice(0, 36).toLowerCase()}`;
+      if (!deduped.has(key)) deduped.set(key, event);
+    }
+
+    return [...deduped.values()].sort((a, b) => b.severity - a.severity).slice(0, 16);
+  }
+
+  private estimatePopulationExposures(events: ExposureSeedEvent[]): PopulationExposure[] {
+    const estimated = events.map((event) => {
+      const radius = this.getExposureRadiusForType(event.type);
+      const basePopulation = radius === 100 ? 900_000 : radius === 50 ? 500_000 : 260_000;
+      const severity = Math.min(200, Math.max(1, event.severity));
+      const exposedPopulation = Math.round(basePopulation + severity * 2_200);
+      return {
+        eventId: `${event.id}-estimated`,
+        eventName: event.name,
+        eventType: event.type,
+        lat: event.lat,
+        lon: event.lon,
+        exposedPopulation,
+        exposureRadiusKm: radius,
+      };
+    });
+    return estimated.sort((a, b) => b.exposedPopulation - a.exposedPopulation);
+  }
+
   private async loadMarkets(): Promise<void> {
     try {
       const nepalQuotePromise = isNepalLocalizedView(this.activeMapView)
@@ -3756,6 +4335,7 @@ export class App {
       const mergedStocks = nepalQuote
         ? [nepalQuote, ...stocksResult.data.filter((item) => item.symbol !== 'NEPSE')]
         : stocksResult.data;
+      const heatmapPanel = this.panels['heatmap'] as HeatmapPanel;
 
       const finnhubConfigMsg = 'FINNHUB_API_KEY not configured — add in Settings';
       this.latestMarkets = mergedStocks;
@@ -3766,7 +4346,15 @@ export class App {
         if (mergedStocks.length === 0) {
           this.panels['markets']?.showConfigError(finnhubConfigMsg);
         }
-        this.panels['heatmap']?.showConfigError(finnhubConfigMsg);
+        const fallbackHeatmap = this.buildHeatmapFallbackFromMarkets(mergedStocks);
+        if (fallbackHeatmap.length > 0) {
+          heatmapPanel.renderHeatmap(fallbackHeatmap);
+          this.latestHeatmapData = fallbackHeatmap;
+        } else if (this.latestHeatmapData.length > 0) {
+          heatmapPanel.renderHeatmap(this.latestHeatmapData);
+        } else {
+          this.panels['heatmap']?.showConfigError(finnhubConfigMsg);
+        }
       } else {
         this.statusPanel?.updateApi('Finnhub', { status: 'ok' });
 
@@ -3774,25 +4362,44 @@ export class App {
           SECTORS.map((s) => ({ ...s, display: s.name })),
           {
             onBatch: (partialSectors) => {
-              (this.panels['heatmap'] as HeatmapPanel).renderHeatmap(
-                partialSectors.map((s) => ({ name: s.name, change: s.change }))
-              );
+              const partial = partialSectors.map((s) => ({ name: s.name, change: s.change }));
+              if (partial.some((item) => item.change !== null)) {
+                heatmapPanel.renderHeatmap(partial);
+              }
             },
           }
         );
-        (this.panels['heatmap'] as HeatmapPanel).renderHeatmap(
-          sectorsResult.data.map((s) => ({ name: s.name, change: s.change }))
-        );
+        const sectorData = sectorsResult.data.map((s) => ({ name: s.name, change: s.change }));
+        if (sectorData.some((item) => item.change !== null)) {
+          heatmapPanel.renderHeatmap(sectorData);
+          this.latestHeatmapData = sectorData;
+        } else {
+          const fallbackHeatmap = this.buildHeatmapFallbackFromMarkets(mergedStocks);
+          if (fallbackHeatmap.length > 0) {
+            heatmapPanel.renderHeatmap(fallbackHeatmap);
+            this.latestHeatmapData = fallbackHeatmap;
+          } else if (this.latestHeatmapData.length > 0) {
+            heatmapPanel.renderHeatmap(this.latestHeatmapData);
+          } else {
+            heatmapPanel.renderHeatmap(sectorData);
+          }
+        }
       }
 
       const commoditiesPanel = this.panels['commodities'] as CommoditiesPanel;
-      const mapCommodity = (c: MarketData) => ({ display: c.display, price: c.price, change: c.change, sparkline: c.sparkline });
+      const mapCommodity = (c: MarketData): CommodityPanelQuote => ({
+        display: c.display,
+        price: c.price,
+        change: c.change,
+        sparkline: c.sparkline,
+      });
 
       let commoditiesLoaded = false;
       if (isNepalLocalizedView(this.activeMapView)) {
         const nepalCommodities = await fetchNepalCommodities();
         if (nepalCommodities.length > 0) {
           commoditiesPanel.renderCommodities(nepalCommodities);
+          this.latestCommodityQuotes = nepalCommodities;
           commoditiesLoaded = true;
         }
       }
@@ -3803,14 +4410,37 @@ export class App {
           await new Promise(r => setTimeout(r, 20_000));
         }
         const commoditiesResult = await fetchMultipleStocks(COMMODITIES, {
-          onBatch: (partial) => commoditiesPanel.renderCommodities(partial.map(mapCommodity)),
+          onBatch: (partial) => {
+            const mappedPartial = partial.map(mapCommodity);
+            if (mappedPartial.some((item) => item.price !== null)) {
+              commoditiesPanel.renderCommodities(mappedPartial);
+            }
+          },
         });
         const mapped = commoditiesResult.data.map(mapCommodity);
         if (mapped.some(d => d.price !== null)) {
           commoditiesPanel.renderCommodities(mapped);
+          this.latestCommodityQuotes = mapped;
           commoditiesLoaded = true;
         }
       }
+
+      if (!commoditiesLoaded) {
+        if (isNepalLocalizedView(this.activeMapView)) {
+          const fallback = await this.buildNepalCommodityFallbackQuotes();
+          if (fallback.length > 0) {
+            commoditiesPanel.renderCommodities(fallback);
+            this.latestCommodityQuotes = fallback;
+            commoditiesLoaded = true;
+          }
+        }
+      }
+
+      if (!commoditiesLoaded && this.latestCommodityQuotes.length > 0) {
+        commoditiesPanel.renderCommodities(this.latestCommodityQuotes);
+        commoditiesLoaded = true;
+      }
+
       if (!commoditiesLoaded) {
         commoditiesPanel.renderCommodities([]);
       }
@@ -3914,6 +4544,7 @@ export class App {
 
     // Handle natural events (EONET - storms, fires, volcanoes, etc.)
     if (eonetResult.status === 'fulfilled') {
+      this.intelligenceCache.naturalEvents = eonetResult.value;
       this.map?.setNaturalEvents(eonetResult.value);
       this.statusPanel?.updateFeed('EONET', {
         status: 'ok',
@@ -3921,6 +4552,7 @@ export class App {
       });
       this.statusPanel?.updateApi('NASA EONET', { status: 'ok' });
     } else {
+      this.intelligenceCache.naturalEvents = [];
       this.map?.setNaturalEvents([]);
       this.statusPanel?.updateFeed('EONET', { status: 'error', errorMessage: String(eonetResult.reason) });
       this.statusPanel?.updateApi('NASA EONET', { status: 'error' });
@@ -4006,6 +4638,7 @@ export class App {
     protests?: { events: SocialUnrestEvent[]; sources: { acled: number; gdelt: number } };
     military?: { flights: MilitaryFlight[]; flightClusters: MilitaryFlightCluster[]; vessels: MilitaryVessel[]; vesselClusters: MilitaryVesselCluster[] };
     earthquakes?: import('@/services/earthquakes').Earthquake[];
+    naturalEvents?: NaturalEvent[];
     usniFleet?: import('@/types').USNIFleetReport;
   } = {};
   private cyberThreatsCache: CyberThreat[] | null = null;
@@ -4182,22 +4815,50 @@ export class App {
           await new Promise(r => setTimeout(r, 15_000));
           result = await fetchUcdpEvents();
         }
-        if (!result.success) {
+        const acledEvents = protestEvents.map((event) => ({
+          latitude: event.lat,
+          longitude: event.lon,
+          event_date: event.time.toISOString(),
+          fatalities: event.fatalities ?? 0,
+        }));
+
+        let events: UcdpGeoEvent[] = [];
+        if (result.success) {
+          events = deduplicateAgainstAcled(result.data, acledEvents);
+        }
+
+        const shouldUseNepalFallback = isNepalLocalizedView(this.activeMapView) && events.length === 0;
+        if (shouldUseNepalFallback) {
+          events = this.buildUcdpFallbackFromProtests(protestEvents, 6);
+        }
+
+        if (events.length === 0 && this.latestUcdpEvents.length > 0) {
+          events = this.latestUcdpEvents.slice(0, 30);
+        }
+
+        if (events.length === 0) {
           dataFreshness.recordError('ucdp_events', 'UCDP events unavailable (retaining prior event state)');
           return;
         }
-        const acledEvents = protestEvents.map(e => ({
-          latitude: e.lat, longitude: e.lon, event_date: e.time.toISOString(), fatalities: e.fatalities ?? 0,
-        }));
-        const events = deduplicateAgainstAcled(result.data, acledEvents);
+
+        this.latestUcdpEvents = events;
         (this.panels['ucdp-events'] as UcdpEventsPanel)?.setEvents(events);
         if (this.mapLayers.ucdpEvents) {
           this.map?.setUcdpEvents(events);
         }
-        if (events.length > 0) dataFreshness.recordUpdate('ucdp_events', events.length);
+        dataFreshness.recordUpdate('ucdp_events', events.length);
       } catch (error) {
         console.error('[Intelligence] UCDP events fetch failed:', error);
-        dataFreshness.recordError('ucdp_events', String(error));
+        const protestEvents = await protestsTask;
+        const fallback = this.buildUcdpFallbackFromProtests(protestEvents, 6);
+        if (fallback.length > 0) {
+          this.latestUcdpEvents = fallback;
+          (this.panels['ucdp-events'] as UcdpEventsPanel)?.setEvents(fallback);
+          if (this.mapLayers.ucdpEvents) this.map?.setUcdpEvents(fallback);
+          dataFreshness.recordUpdate('ucdp_events', fallback.length);
+        } else {
+          dataFreshness.recordError('ucdp_events', String(error));
+        }
       }
     })());
 
@@ -4248,25 +4909,49 @@ export class App {
     // Fetch population exposure estimates after upstream intelligence loads complete.
     // This avoids race conditions where UCDP/protest data is still in-flight.
     try {
-      const ucdpEvts = (this.panels['ucdp-events'] as UcdpEventsPanel)?.getEvents?.() || [];
-      const events = [
-        ...(this.intelligenceCache.protests?.events || []).slice(0, 10).map(e => ({
-          id: e.id, lat: e.lat, lon: e.lon, type: 'conflict' as const, name: e.title || 'Protest',
-        })),
-        ...ucdpEvts.slice(0, 10).map(e => ({
-          id: e.id, lat: e.latitude, lon: e.longitude, type: e.type_of_violence as string, name: `${e.side_a} vs ${e.side_b}`,
-        })),
-      ];
-      if (events.length > 0) {
-        const exposures = await enrichEventsWithExposure(events);
+      const protestEvents = this.intelligenceCache.protests?.events || [];
+      const ucdpEvents = (this.panels['ucdp-events'] as UcdpEventsPanel)?.getEvents?.() || this.latestUcdpEvents;
+      const seeds = await this.buildPopulationExposureSeedEvents(ucdpEvents, protestEvents);
+
+      let exposures: PopulationExposure[] = [];
+      if (seeds.length > 0) {
+        try {
+          exposures = await enrichEventsWithExposure(
+            seeds.map((event) => ({
+              id: event.id,
+              name: event.name,
+              type: event.type,
+              lat: event.lat,
+              lon: event.lon,
+            }))
+          );
+        } catch (error) {
+          console.warn('[Intelligence] Exposure enrichment failed; using estimated fallback:', error);
+        }
+      }
+
+      if (exposures.length === 0 && seeds.length > 0) {
+        exposures = this.estimatePopulationExposures(seeds);
+      }
+
+      if (exposures.length === 0 && this.latestPopulationExposures.length > 0) {
+        exposures = this.latestPopulationExposures;
+      }
+
+      if (exposures.length > 0) {
+        this.latestPopulationExposures = exposures;
         (this.panels['population-exposure'] as PopulationExposurePanel)?.setExposures(exposures);
-        if (exposures.length > 0) dataFreshness.recordUpdate('worldpop', exposures.length);
+        dataFreshness.recordUpdate('worldpop', exposures.length);
       } else {
         (this.panels['population-exposure'] as PopulationExposurePanel)?.setExposures([]);
       }
     } catch (error) {
       console.error('[Intelligence] Population exposure fetch failed:', error);
-      dataFreshness.recordError('worldpop', String(error));
+      if (this.latestPopulationExposures.length > 0) {
+        (this.panels['population-exposure'] as PopulationExposurePanel)?.setExposures(this.latestPopulationExposures);
+      } else {
+        dataFreshness.recordError('worldpop', String(error));
+      }
     }
 
     // Now trigger CII refresh with all intelligence data
@@ -4739,7 +5424,7 @@ export class App {
     const monitorPanel = this.panels['monitors'] as MonitorPanel;
     const localized = localizeNewsForView(this.allNews, {
       view: this.activeMapView,
-      asiaFallback: this.newsByCategory['asia'],
+      asiaFallback: this.getSourceNewsItems('asia'),
     });
     monitorPanel.renderResults(localized);
   }
@@ -4785,10 +5470,52 @@ export class App {
     }
   }
 
+  private applyFirePanelData(stats: FireRegionStats[], mapData: MapFire[], totalCount: number): void {
+    if (totalCount > 0 && mapData.length > 0) {
+      signalAggregator.ingestSatelliteFires(mapData.map((fire) => ({
+        lat: fire.lat,
+        lon: fire.lon,
+        brightness: fire.brightness,
+        frp: fire.frp,
+        region: fire.region,
+        acq_date: fire.acq_date,
+      })));
+    }
+
+    this.map?.setFires(totalCount > 0 ? mapData : []);
+
+    (this.panels['satellite-fires'] as SatelliteFiresPanel)?.update(stats, totalCount);
+    this.latestFireStats = stats;
+    this.latestFireMapData = mapData;
+    this.latestFireTotalCount = totalCount;
+  }
+
+  private useCachedFireDataIfAvailable(): boolean {
+    if (this.latestFireTotalCount <= 0 || this.latestFireMapData.length === 0) return false;
+    this.map?.setFires(this.latestFireMapData);
+    (this.panels['satellite-fires'] as SatelliteFiresPanel)?.update(this.latestFireStats, this.latestFireTotalCount);
+    return true;
+  }
+
+  private async applyNepalFireFallback(): Promise<boolean> {
+    if (!isNepalLocalizedView(this.activeMapView)) return false;
+    const fallback = await this.buildNepalFireFallbackFromNaturalEvents();
+    if (!fallback) return false;
+
+    this.applyFirePanelData(fallback.stats, fallback.mapData, fallback.totalCount);
+    dataFreshness.recordUpdate('firms', fallback.totalCount);
+    return true;
+  }
+
   private async loadFirmsData(): Promise<void> {
     try {
       const fireResult = await fetchAllFires(1);
       if (fireResult.skipped) {
+        const fallbackApplied = await this.applyNepalFireFallback();
+        if (fallbackApplied || this.useCachedFireDataIfAvailable()) {
+          this.statusPanel?.updateApi('FIRMS', { status: 'warning' });
+          return;
+        }
         this.panels['satellite-fires']?.showConfigError('NASA_FIRMS_API_KEY not configured — add in Settings');
         this.statusPanel?.updateApi('FIRMS', { status: 'error' });
         return;
@@ -4797,24 +5524,11 @@ export class App {
       if (totalCount > 0) {
         const flat = flattenFires(regions);
         const stats = computeRegionStats(regions);
-
-        // Feed signal aggregator
-        signalAggregator.ingestSatelliteFires(flat.map(f => ({
-          lat: f.location?.latitude ?? 0,
-          lon: f.location?.longitude ?? 0,
-          brightness: f.brightness,
-          frp: f.frp,
-          region: f.region,
-          acq_date: new Date(f.detectedAt).toISOString().slice(0, 10),
-        })));
-
-        // Feed map layer
-        this.map?.setFires(toMapFires(flat));
-
-        // Feed panel
-        (this.panels['satellite-fires'] as SatelliteFiresPanel)?.update(stats, totalCount);
+        const mapData = toMapFires(flat);
+        this.applyFirePanelData(stats, mapData, totalCount);
 
         dataFreshness.recordUpdate('firms', totalCount);
+        this.statusPanel?.updateApi('FIRMS', { status: 'ok' });
 
         // Report to temporal baseline (fire-and-forget)
         updateAndCheck([
@@ -4825,15 +5539,24 @@ export class App {
           }
         }).catch(() => { });
       } else {
-        // Still update panel so it exits loading spinner
-        (this.panels['satellite-fires'] as SatelliteFiresPanel)?.update([], 0);
+        const fallbackApplied = await this.applyNepalFireFallback();
+        if (fallbackApplied || this.useCachedFireDataIfAvailable()) {
+          this.statusPanel?.updateApi('FIRMS', { status: 'warning' });
+          return;
+        }
+        this.applyFirePanelData([], [], 0);
+        this.statusPanel?.updateApi('FIRMS', { status: 'ok' });
       }
-      this.statusPanel?.updateApi('FIRMS', { status: 'ok' });
     } catch (e) {
       console.warn('[App] FIRMS load failed:', e);
-      (this.panels['satellite-fires'] as SatelliteFiresPanel)?.update([], 0);
-      this.statusPanel?.updateApi('FIRMS', { status: 'error' });
-      dataFreshness.recordError('firms', String(e));
+      const fallbackApplied = await this.applyNepalFireFallback();
+      if (fallbackApplied || this.useCachedFireDataIfAvailable()) {
+        this.statusPanel?.updateApi('FIRMS', { status: 'warning' });
+      } else {
+        this.applyFirePanelData([], [], 0);
+        this.statusPanel?.updateApi('FIRMS', { status: 'error' });
+        dataFreshness.recordError('firms', String(e));
+      }
     }
   }
 
